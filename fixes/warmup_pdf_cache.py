@@ -11,7 +11,7 @@ import sys
 import sqlite3
 import hashlib
 import time
-import base64
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import pymupdf
 
@@ -23,6 +23,15 @@ if PROJECT_ROOT not in sys.path:
 from config import get_db_path, PDF_BASE_DIR
 
 PDF_THUMB_CACHE_DIR = os.path.join(PROJECT_ROOT, "cache", "pdf_thumbs")
+
+
+def _atomic_replace(src: str, dst: str) -> None:
+    try:
+        os.replace(src, dst)
+    except PermissionError:
+        # Windows 下并发任务可能正在读取或替换同一缓存文件，已有完整副本即可复用。
+        if not os.path.isfile(dst):
+            raise
 
 
 def resolve_pdf_path(raw_path: str) -> str:
@@ -58,23 +67,35 @@ def resolve_pdf_path(raw_path: str) -> str:
 def render_single_pdf(file_path: str, mtime: float, dpi: int = 105, quality: int = 75) -> bool:
     """底层光栅化与持久化磁盘缓存处理函数"""
     try:
+        os.makedirs(PDF_THUMB_CACHE_DIR, exist_ok=True)
         key = hashlib.md5(f"{file_path}_{mtime}_{dpi}_{quality}".encode("utf-8")).hexdigest()
         done_flag = os.path.join(PDF_THUMB_CACHE_DIR, f"{key}_done.flag")
-        
+
         if os.path.exists(done_flag):
             return True
 
-        doc = pymupdf.open(file_path)
-        for i, page in enumerate(doc):
-            cpath = os.path.join(PDF_THUMB_CACHE_DIR, f"{key}_{i}.jpg")
-            pix = page.get_pixmap(dpi=dpi)
-            img_bytes = pix.tobytes("jpeg", quality)
-            with open(cpath, "wb") as f:
-                f.write(img_bytes)
-        doc.close()
-        
-        with open(done_flag, "w", encoding="utf-8") as f:
-            f.write("1")
+        with pymupdf.open(file_path) as doc:
+            for i, page in enumerate(doc):
+                cpath = os.path.join(PDF_THUMB_CACHE_DIR, f"{key}_{i}.jpg")
+                pix = page.get_pixmap(dpi=dpi)
+                img_bytes = pix.tobytes("jpeg", quality)
+                tmp_path = f"{cpath}.{uuid.uuid4().hex}.tmp"
+                try:
+                    with open(tmp_path, "wb") as f:
+                        f.write(img_bytes)
+                    _atomic_replace(tmp_path, cpath)
+                finally:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+
+        tmp_flag = f"{done_flag}.{uuid.uuid4().hex}.tmp"
+        try:
+            with open(tmp_flag, "w", encoding="utf-8") as f:
+                f.write("1")
+            _atomic_replace(tmp_flag, done_flag)
+        finally:
+            if os.path.exists(tmp_flag):
+                os.remove(tmp_flag)
         return True
     except Exception:
         return False

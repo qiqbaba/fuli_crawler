@@ -549,11 +549,11 @@ _TOOL_LIST: Tuple[Tool, ...] = (
     ),
     Tool(
         id="r2-download", group="sync", title="R2 PDF 并发下载",
-        description="从 Cloudflare R2 下载 PDF 到本地；默认限量处理，不触发云端删除。",
+        description="从 Cloudflare R2 下载 PDF 到本地；默认不限量处理，不触发云端删除。",
         module="sync.r2_sync", argv_builder=_r2_builder(False), danger=True,
         params=(
             Param("year", "仅处理年份（留空为全部）", "text", ""),
-            Param("max_files", "最多下载文件数（0 为不限）", "int", 10, min_value=0, max_value=100000),
+            Param("max_files", "最多下载文件数（0 为不限）", "int", 0, min_value=0, max_value=100000),
             Param("workers", "并发下载数", "int", 8, min_value=1, max_value=50),
             Param("output", "本地保存目录（留空用 PDF 根目录）", "text", ""),
             Param("resume", "启用断点续传", "bool", True),

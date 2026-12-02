@@ -58,13 +58,6 @@
 .tool-item.active { background: var(--accent-soft); border-color: var(--accent); }
 .tool-head { display: flex; align-items: center; gap: 8px; }
 .tool-name { font-size: 13px; font-weight: 600; }
-.tool-danger {
-  font-size: 10px;
-  color: var(--warn);
-  border: 1px solid var(--warn);
-  border-radius: 999px;
-  padding: 1px 6px;
-}
 .tool-desc { font-size: 11px; color: var(--muted); line-height: 1.5; }
 
 .job-main {
@@ -110,16 +103,6 @@
   padding-top: 6px;
 }
 .param-check input { accent-color: var(--accent); }
-
-.ack {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 14px;
-  font-size: 12px;
-  color: var(--warn);
-}
-.ack input { accent-color: var(--accent); }
 
 .form-actions { display: flex; align-items: center; gap: 14px; margin-top: 14px; }
 .form-actions button.primary {

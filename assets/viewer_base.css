@@ -870,8 +870,11 @@
     /* 双列/三列画廊：等宽等高，gap 归零以确保列间分割线绝对居中 */
     div[data-testid="stHorizontalBlock"]:has(> div[data-testid="stColumn"] .card-title-row) {
         display: flex !important;
+        flex: 0 0 auto !important;
         align-items: stretch !important;
         width: 100% !important;
+        height: auto !important;
+        min-height: 0 !important;
         gap: 0 !important;
     }
     div[data-testid="stHorizontalBlock"]:has(> div[data-testid="stColumn"] .card-title-row) > div[data-testid="stColumn"] {
@@ -1154,9 +1157,7 @@
         max-width: 100% !important;
         min-width: 0 !important;
         align-self: stretch !important;
-        flex-grow: 1 !important;
-        flex-shrink: 0 !important;
-        flex-basis: auto !important;
+        flex: 0 0 auto !important;
         margin: 0 !important;
         padding: 0 !important;
         box-sizing: border-box !important;

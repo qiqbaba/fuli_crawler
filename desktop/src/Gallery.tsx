@@ -145,9 +145,12 @@ function PdfPreview({ path }: { path: string }) {
           alt={`PDF 第 ${index + 1} 页`}
           loading={index === 0 ? 'eager' : 'lazy'}
           onError={() => {
-            // 单页渲染失败（损坏页/临时网络错误）只暂停自动加载，稍后可继续下滑重试
+            if (index === 0) {
+              setPageCount(0)
+              return
+            }
+            // 404 表示已到文档末尾；其它渲染错误也停止继续请求，避免一路请求到上限。
             setEnded(true)
-            window.setTimeout(() => setEnded(false), 3000)
           }}
         />
       ))}

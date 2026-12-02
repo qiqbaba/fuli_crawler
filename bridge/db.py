@@ -13,6 +13,7 @@ import json
 import os
 import sqlite3
 import time
+from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
 from config import PROJECT_ROOT, PDF_BASE_DIR, get_db_path
@@ -78,10 +79,15 @@ _INDEX_STATEMENTS = (
 )
 
 
-def connect() -> sqlite3.Connection:
+@contextmanager
+def connect():
     conn = sqlite3.connect(get_db_path(), check_same_thread=False, timeout=15)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 _indexes_ready = False
@@ -773,6 +779,26 @@ def delete_record(record_id: Any, pdf_path: str = "") -> Dict[str, Any]:
         if not target_pdf:
             target_pdf = resolve_pdf_path(pdf_path)
     else:
+        if not os.path.exists(db_path):
+            return {
+                "ok": False, "record_id": str(record_id), "db_deleted": False,
+                "pdf_deleted": False, "other_refs": 0, "message": "数据库中未找到该记录",
+            }
+        try:
+            with connect() as conn:
+                row = conn.execute("SELECT pdf_path FROM resources WHERE id = ?", (record_id,)).fetchone()
+        except sqlite3.Error as exc:
+            return {
+                "ok": False, "record_id": str(record_id), "db_deleted": False,
+                "pdf_deleted": False, "other_refs": 0, "message": f"数据库查询失败: {exc}",
+            }
+        if row is None:
+            return {
+                "ok": False, "record_id": str(record_id), "db_deleted": False,
+                "pdf_deleted": False, "other_refs": 0, "message": "数据库中未找到该记录",
+            }
+        # 以数据库记录为准，避免客户端传入其它 PDF 路径导致误删。
+        pdf_path = row["pdf_path"] or ""
         target_pdf = resolve_pdf_path(pdf_path)
 
     other_refs = 0

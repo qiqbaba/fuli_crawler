@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import tempfile
 from typing import Optional
 
 from config import PROJECT_ROOT, PDF_BASE_DIR
@@ -61,8 +62,21 @@ def render_page(real_path: str, page: int, dpi: int, quality: int) -> Optional[b
         except TypeError:
             data = pix.tobytes("jpeg", quality)
 
-    tmp_path = f"{cache_path}.{os.getpid()}.tmp"
-    with open(tmp_path, "wb") as f:
-        f.write(data)
-    os.replace(tmp_path, cache_path)
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=THUMB_CACHE_DIR, prefix=f"{key}_{page}.", suffix=".tmp", delete=False
+        ) as f:
+            tmp_path = f.name
+            f.write(data)
+        os.replace(tmp_path, cache_path)
+    except PermissionError:
+        # Windows 下其它请求可能正在读取已生成的缓存，此时直接复用该文件。
+        if not os.path.isfile(cache_path):
+            raise
+        with open(cache_path, "rb") as f:
+            return f.read()
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.remove(tmp_path)
     return data

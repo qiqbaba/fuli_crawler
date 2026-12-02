@@ -177,9 +177,15 @@ class PDFGenerator:
         pdf_path = os.path.join(save_dir, f"{base_filename}.pdf")
 
         counter = 1
-        while os.path.exists(pdf_path):
-            pdf_path = os.path.join(save_dir, f"{base_filename}_{counter}.pdf")
-            counter += 1
+        while True:
+            try:
+                fd = os.open(pdf_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                pdf_path = os.path.join(save_dir, f"{base_filename}_{counter}.pdf")
+                counter += 1
+            else:
+                os.close(fd)
+                break
 
         return pdf_path
 
@@ -198,8 +204,24 @@ class PDFGenerator:
                     except Exception:
                         pass
                 return result
-            # 上传失败时保留本地文件，返回相对路径避免数据丢失
-            return f"pdf/{year}/{os.path.basename(local_path)}"
+            # 上传失败时保留本地文件，移到持久目录并返回可访问的相对路径
+            import shutil
+
+            fallback_dir = os.path.join(PDF_BASE_DIR, year)
+            os.makedirs(fallback_dir, exist_ok=True)
+            fallback_path = os.path.join(fallback_dir, os.path.basename(local_path))
+            counter = 1
+            while os.path.exists(fallback_path):
+                fallback_path = os.path.join(
+                    fallback_dir, f"{os.path.splitext(os.path.basename(local_path))[0]}_{counter}.pdf"
+                )
+                counter += 1
+            try:
+                shutil.move(local_path, fallback_path)
+            except OSError as exc:
+                logger.warning("移动 R2 上传失败文件到持久目录失败: %s", exc)
+                return os.path.abspath(local_path)
+            return f"pdf/{year}/{os.path.basename(fallback_path)}"
         else:
             rel_path = f"pdf/{year}/{os.path.basename(local_path)}"
             return rel_path.replace('\\', '/')
@@ -471,6 +493,11 @@ class PDFGenerator:
                 page = None
         except Exception as e:
             logger.error("PDF 生成失败: %s", e)
+            if os.path.exists(local_path):
+                try:
+                    os.remove(local_path)
+                except OSError:
+                    pass
             if page and not is_reuse_page:
                 try:
                     page.unroute("**/*")

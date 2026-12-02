@@ -145,6 +145,7 @@ class LiveStatusRunner:
         self.duration = 0.0
         self.has_error = False
         self.error_msg = ""
+        self.rendered_text = ""
 
     def get_text(self) -> str:
         return self.raw_text
@@ -172,10 +173,7 @@ def live_sync_status(
     t0 = time.time()
 
     with st.status(running_label, expanded=True) as status_box:
-        log_placeholder = st.empty()
-        log_placeholder.caption(T("已就绪，正在监听底层控制台输出与实时进度..."))
-
-        def _on_update(full_text: str):
+        def _on_update(full_text: str, output):
             cleaned = clean_sync_log(full_text)
             if cleaned:
                 lines = cleaned.splitlines()
@@ -186,9 +184,18 @@ def live_sync_status(
                     )
                 else:
                     display_text = cleaned
-                log_placeholder.code(display_text, language="text")
+                output.code(display_text, language="text")
+            else:
+                output.caption(T("已就绪，正在监听底层控制台输出与实时进度..."))
+            runner.rendered_text = full_text
 
-        with LiveSyncLogCapture(on_update=_on_update, logger_names=logger_names) as log_cap:
+        with LiveSyncLogCapture(logger_names=logger_names) as log_cap:
+            @st.fragment(run_every="1s")
+            def _render_live_logs():
+                # 下载线程只写缓冲区；fragment 自主创建占位容器，避免跨上下文写入。
+                _on_update(log_cap.get_text(), st.empty())
+
+            _render_live_logs()
             try:
                 yield runner
             except Exception as e:
@@ -201,8 +208,10 @@ def live_sync_status(
                 runner.duration = dur
                 runner.raw_text = log_cap.get_text()
 
-                # 最终刷新一次 UI
-                _on_update(runner.raw_text)
+                # 最后一次采样后新增的日志在主线程补刷，避免任务结束时遗漏尾部。
+                final_text = log_cap.get_text()
+                if final_text != runner.rendered_text:
+                    _on_update(final_text, st.empty())
 
                 # 判断是否有显式错误标识（各调用点会吞异常并打印，需要覆盖常见错误文案）
                 is_failed = runner.has_error or bool(
@@ -527,18 +536,12 @@ def render_tab_supabase_sync():
         clean_cloud = st.checkbox(T("同步成功后清理云端已同步记录"), value=False, key="sb_clean_cloud")
         st.caption(T("提示：如果本次同步未勾选清理，后续可切换上方操作模式为「单独清理云端已同步记录」随时执行安全清理。"))
 
-        confirm_clean = False
         if clean_cloud:
             st.warning(T("警告：勾选此项将在本地成功合并后，从 Supabase 云端分批 DELETE 已同步记录。此操作不可逆，主要用于保持云端数据库在 500MB 免费额度以内。"))
-            confirm_clean = st.checkbox(T("我已知晓风险，确认执行云端清理"), value=False, key="sb_confirm_clean")
 
         btn_sync = st.button(T("开始同步 Supabase 数据"), type="primary")
 
         if btn_sync:
-            if clean_cloud and not confirm_clean:
-                st.error(T("已开启清理云端数据，但未勾选确认复选框。操作已拦截。"))
-                return
-
             with live_sync_status(
                 running_label=T("正在连接 Supabase 并执行流式同步与合并..."),
                 complete_label=T("Supabase 数据同步完成"),
@@ -586,46 +589,16 @@ def render_tab_supabase_sync():
         with c2:
             clean_limit = st.number_input(T("最大清理记录数 (0为不限)"), min_value=0, max_value=1000000, value=0, step=1000, key="sb_clean_limit")
 
-        # 保证互斥联动：初始化与状态回调（不可同时勾选）
-        if "sb_clean_dry_run" not in st.session_state:
-            st.session_state["sb_clean_dry_run"] = True
-        if "sb_clean_force_confirm" not in st.session_state:
-            st.session_state["sb_clean_force_confirm"] = False
-
-        # 若历史状态中两者同时为 True，优先纠正为安全预览模式
-        if st.session_state.get("sb_clean_dry_run") and st.session_state.get("sb_clean_force_confirm"):
-            st.session_state["sb_clean_force_confirm"] = False
-
-        def _on_sb_dry_run_change():
-            if st.session_state.get("sb_clean_dry_run"):
-                st.session_state["sb_clean_force_confirm"] = False
-
-        def _on_sb_force_confirm_change():
-            if st.session_state.get("sb_clean_force_confirm"):
-                st.session_state["sb_clean_dry_run"] = False
-
-        c3, c4 = st.columns([1.5, 2.5])
-        with c3:
-            clean_dry_run = st.checkbox(
-                T("仅模拟预览 (dry-run)"),
-                key="sb_clean_dry_run",
-                on_change=_on_sb_dry_run_change,
-                help=T("只扫描比对云端与本地记录，统计待清理与保留项，不执行实际删除")
-            )
-        with c4:
-            clean_force_confirm = st.checkbox(
-                T("我已知晓风险，确认从 Supabase 删除已在本地归档的数据"),
-                key="sb_clean_force_confirm",
-                on_change=_on_sb_force_confirm_change
-            )
+        clean_dry_run = st.checkbox(
+            T("仅模拟预览 (dry-run)"),
+            key="sb_clean_dry_run",
+            value=True,
+            help=T("只扫描比对云端与本地记录，统计待清理与保留项，不执行实际删除")
+        )
 
         btn_clean = st.button(T("开始执行云端已同步数据清理"), type="primary")
 
         if btn_clean:
-            if not clean_dry_run and not clean_force_confirm:
-                st.error(T("未开启模拟预览 (dry-run) 时，必须勾选风险确认复选框方可执行实际删除。操作已拦截。"))
-                return
-
             with live_sync_status(
                 running_label=T("正在比对云端与本地记录并执行安全清理..."),
                 complete_label=T("Supabase 云端清理完成"),
@@ -904,18 +877,11 @@ def render_tab_r2_sync():
                     help=T("等同于终端输入 N，本地无副本的文件会被保留")
                 )
             with b_cols[1]:
-                need_risky = p["missing_count"] > 0 and not p["dry_run"] and not p["force"]
-                risky_ok = True
-                if need_risky:
-                    risky_ok = st.checkbox(
-                        T("我已知晓风险，确认删除这些无副本文件"),
-                        key=f"r2_cleanup_risky_{p['token']}"
-                    )
                 st.button(
                     T("连同无副本文件一并删除"),
                     use_container_width=True,
                     key="r2_cleanup_btn_delete",
-                    disabled=(p["dry_run"] or p["missing_count"] == 0 or not risky_ok),
+                    disabled=(p["dry_run"] or p["missing_count"] == 0),
                     on_click=_set_cleanup_choice,
                     args=("delete",),
                     help=T("等同于终端输入 y")
@@ -1035,7 +1001,7 @@ def render_tab_r2_sync():
             if st.session_state.get("r2_cleanup_pending"):
                 _render_cleanup_confirm(st.session_state["r2_cleanup_pending"])
 
-        # ---- 后续 rerun（如勾选风险确认复选框）时保持确认区可见 ----
+        # ---- 后续 rerun 时保持确认区可见 ----
         elif pending:
             _render_cleanup_confirm(pending)
 

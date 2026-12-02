@@ -126,7 +126,6 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const selected = tools.find((tool) => tool.id === selectedId) ?? tools[0] ?? null
   const [values, setValues] = useState<ParamValues>({})
-  const [ack, setAck] = useState(false)
   const [jobId, setJobId] = useState<string | null>(null)
   const [logs, setLogs] = useState<string[]>([])
   const [status, setStatus] = useState<JobState | null>(null)
@@ -162,7 +161,6 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
   const currentToolId = selected?.id ?? ''
   useEffect(() => {
     setValues(defaultValues(selected))
-    setAck(false)
     setError('')
   }, [currentToolId])
 
@@ -210,9 +208,6 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
     if (element) element.scrollTop = element.scrollHeight
   }, [logs])
 
-  const hasDryRun = selected?.params.some(
-    (spec) => spec.name === 'run' && spec.default === false,
-  ) ?? false
   const presets = selected?.presets
 
   const setParam = (name: string, next: ParamValue) => {
@@ -242,10 +237,6 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
 
   const submit = async () => {
     if (!selected) return
-    if (selected.danger && !ack) {
-      setError('该工具可能改动数据，请先勾选风险确认')
-      return
-    }
     setSubmitting(true)
     setError('')
     setLogs([])
@@ -253,7 +244,7 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
     setJobId(null)
     const seq = ++requestSeq.current
     try {
-      const payload: Record<string, unknown> = { ...values, _ack: ack }
+      const payload: Record<string, unknown> = { ...values }
       const job = await api.createJob(selected.id, payload)
       if (seq !== requestSeq.current) return
       setLogs(job.logs ?? [])
@@ -301,7 +292,6 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
               >
                 <span className="tool-head">
                   <span className="tool-name">{tool.title}</span>
-                  {tool.danger && <span className="tool-danger">需确认</span>}
                 </span>
                 <span className="tool-desc">{tool.description}</span>
               </button>
@@ -335,18 +325,6 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
                   />
                 ))}
               </div>
-              {selected.danger && (
-                <label className="ack">
-                  <input
-                    type="checkbox"
-                    checked={ack}
-                    onChange={(event) => setAck(event.target.checked)}
-                  />
-                  {hasDryRun
-                    ? '我已知晓该工具可能改动数据；默认仅以 Dry Run 预览，需再勾选「正式执行」参数才会写入'
-                    : '我已知晓该工具没有预览模式，确认后会立即写入数据'}
-                </label>
-              )}
               <div className="form-actions">
                 <button className="primary" onClick={submit} disabled={submitting}>
                   {submitting ? '提交中…' : '执行任务'}
