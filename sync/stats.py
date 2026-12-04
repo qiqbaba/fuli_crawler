@@ -160,7 +160,13 @@ def query_supabase():
         # 这是 Supabase 推荐的方式（/rest/v1/sql 端点在新项目中已被移除）
         rpc_result = _try_rpc_table_size(clean_url, key)
         if rpc_result:
-            logger.info("[+] 表大小 (RPC): %s", rpc_result)
+            # RPC 返回形如 [{"size": "122 MB"}]，直接打印会让前端指标卡显示一坨 JSON
+            size_text = ""
+            if isinstance(rpc_result, list) and rpc_result and isinstance(rpc_result[0], dict):
+                size_text = str(rpc_result[0].get("size") or "")
+            elif isinstance(rpc_result, dict):
+                size_text = str(rpc_result.get("size") or "")
+            logger.info("[+] 表大小 (RPC): %s", size_text or rpc_result)
             logger.info("    💡 免费额度: 500 MB 数据库存储 (Supabase Free Tier)")
         else:
             # 方式 B: RPC 也不可用，用记录数和平均行大小估算

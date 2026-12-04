@@ -572,13 +572,17 @@ def run_fix_names_and_paths(args):
         print(f"[-] 错误: 数据库文件不存在: {db_path}")
         sys.exit(1)
     if not os.path.exists(unknown_year_dir):
-        print(f"[-] 错误: 未知年份目录不存在: {unknown_year_dir}")
-        sys.exit(1)
+        # 没有 Unknown_Year 目录属于正常状态（例如从未生成过未知日期 PDF，或已修复完毕）。
+        # 原实现直接 sys.exit(1)，会让 Phase 2（全量文件名/年份纠偏）被跳过，
+        # 且工作台任务被标记为失败。这里仅提示并跳过 Phase 1。
+        print(f"[*] 未检测到未知年份目录: {unknown_year_dir}，跳过 Phase 1，继续执行 Phase 2。")
 
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
 
-    files = [f for f in os.listdir(unknown_year_dir) if f.endswith(".pdf")]
+    files = []
+    if os.path.isdir(unknown_year_dir):
+        files = [f for f in os.listdir(unknown_year_dir) if f.endswith(".pdf")]
     total_files = len(files)
     print(f"[*] 扫描到 Unknown_Year 下的 PDF 文件数: {total_files}")
 
@@ -649,7 +653,17 @@ def run_fix_names_and_paths(args):
                 continue
 
         matched_date = unique_dates[0]
-        matched_ids = [r[0] for r in matched_rows]
+        # 同标题可能命中多条记录，但当前磁盘文件只属于其中一条。
+        # 旧实现把匹配到的所有 ID 一起改成新路径，会让其它记录原有 PDF 变成孤儿。
+        matched_ids = []
+        for r in matched_rows:
+            db_pdf = (r[3] or "").replace('\\', '/')
+            if db_pdf and os.path.basename(db_pdf).lower() == filename.lower():
+                matched_ids.append(r[0])
+        if not matched_ids and len(matched_rows) == 1:
+            matched_ids = [matched_rows[0][0]]
+        if not matched_ids:
+            print(f"[WARN] 文件 {filename} 命中 {len(matched_rows)} 条同标题记录且无法确定归属，将不写回数据库")
 
         if matched_date == "Unknown_Date" or not matched_date:
             stats["still_unknown_date"] += 1
@@ -702,10 +716,11 @@ def run_fix_names_and_paths(args):
                 os.rename(src_path, dst_path)
                 # 统一写回相对路径（pdf/年份/文件名.pdf），与爬虫入库格式保持一致
                 new_pdf_path = to_relative_path(dst_path)
-                id_placeholders = ",".join("?" for _ in matched_ids)
-                cursor.execute(
-                    f"UPDATE resources SET pdf_path = ? WHERE id IN ({id_placeholders})",
-                    [new_pdf_path] + matched_ids)
+                if matched_ids:
+                    id_placeholders = ",".join("?" for _ in matched_ids)
+                    cursor.execute(
+                        f"UPDATE resources SET pdf_path = ? WHERE id IN ({id_placeholders})",
+                        [new_pdf_path] + matched_ids)
                 success_moved += 1
             except Exception as e:
                 print(f"[-] 移动文件失败 {os.path.basename(src_path)}: {e}")
@@ -828,7 +843,17 @@ def run_fix_names_and_paths(args):
                     name, ext = os.path.splitext(new_filename)
                     dst_path = os.path.join(target_dir, f"{name}_1{ext}")
 
-            matched_ids = [r["id"] for r in matched_records]
+            # 只把 pdf_path 写回真正指向该文件的那条记录（按文件名匹配）；
+            # 无法唯一确定时宁可不动数据库，也不要把同标题的其它记录一起改写。
+            matched_ids = []
+            for r in matched_records:
+                db_pdf = (r.get("pdf_path") or "").replace("\\", "/")
+                if db_pdf and os.path.basename(db_pdf).lower() == filename.lower():
+                    matched_ids.append(r["id"])
+            if not matched_ids and len(matched_records) == 1:
+                matched_ids = [matched_records[0]["id"]]
+            if not matched_ids:
+                print(f"    [!] 命中 {len(matched_records)} 条同标题记录但无法确定归属，跳过数据库写回: {filename}")
             rel_src = os.path.relpath(src_path, pdf_base)
             rel_dst = os.path.relpath(dst_path, pdf_base)
             print(f"  [PLAN] ID: {matched_ids} | pdf/{rel_src} -> pdf/{rel_dst}")
@@ -838,11 +863,12 @@ def run_fix_names_and_paths(args):
                     os.rename(src_path, dst_path)
                     # 统一写回相对路径（pdf/年份/文件名.pdf），与爬虫入库格式保持一致
                     new_pdf_path = to_relative_path(dst_path)
-                    id_placeholders = ",".join("?" for _ in matched_ids)
-                    cursor.execute(
-                        f"UPDATE resources SET pdf_path = ? WHERE id IN ({id_placeholders})",
-                        [new_pdf_path] + matched_ids
-                    )
+                    if matched_ids:
+                        id_placeholders = ",".join("?" for _ in matched_ids)
+                        cursor.execute(
+                            f"UPDATE resources SET pdf_path = ? WHERE id IN ({id_placeholders})",
+                            [new_pdf_path] + matched_ids
+                        )
                     phase2_success += 1
                 except Exception as e:
                     print(f"    [-] 修复失败: {e}")
@@ -1162,16 +1188,18 @@ class MissingPDFDownloader:
         except Exception as e:
             print(f"[-] 进度文件写入失败: {e}", flush=True)
 
-    def _db_update(self, sql: str, params: tuple):
-        """线程安全的 SQLite 更新操作"""
+    def _db_update(self, sql: str, params: tuple) -> bool:
+        """线程安全的 SQLite 更新操作，返回是否真正写入了记录"""
         with self.db_lock:
             conn = sqlite3.connect(self.db_path)
             cursor = conn.cursor()
             try:
                 cursor.execute(sql, params)
                 conn.commit()
+                return cursor.rowcount > 0
             except Exception as e:
                 print(f"[-] 数据库更新异常: {e}", flush=True)
+                return False
             finally:
                 conn.close()
 
@@ -1219,9 +1247,10 @@ class MissingPDFDownloader:
                     pdf_rel = ""
                 if _pdf_file_exists(pdf_rel):
                     item_status = f"[-] 页面 404，但本地 PDF 仍存在，已保留 pdf_path ID={r_id} 来源={source}"
-                else:
-                    self._db_update("UPDATE resources SET pdf_path = '' WHERE id = ?", (r_id,))
+                elif self._db_update("UPDATE resources SET pdf_path = '' WHERE id = ?", (r_id,)):
                     item_status = f"[-] 页面 404 (已清理 pdf_path) ID={r_id} 来源={source}"
+                else:
+                    item_status = f"[-] 页面 404，但 pdf_path 清理失败 ID={r_id} 来源={source}"
                 with self.lock:
                     self.processed += 1
                     self.not_found += 1
@@ -1237,12 +1266,20 @@ class MissingPDFDownloader:
                 )
 
                 if rel_pdf_path:
-                    self._db_update("UPDATE resources SET pdf_path = ? WHERE id = ?", (rel_pdf_path, r_id))
+                    db_ok = self._db_update("UPDATE resources SET pdf_path = ? WHERE id = ?", (rel_pdf_path, r_id))
                     with self.lock:
                         self.processed += 1
-                        self.success += 1
-                    generated_path = rel_pdf_path
-                    item_status = f"[+] 渲染成功 ID={r_id} 来源={source} -> {rel_pdf_path}"
+                        if db_ok:
+                            self.success += 1
+                        else:
+                            # PDF 已生成但写库失败：必须计入失败，否则下一轮 rebuild
+                            # 仍会认为该记录缺失并重复渲染，产生重复文件。
+                            self.failed += 1
+                    if db_ok:
+                        generated_path = rel_pdf_path
+                        item_status = f"[+] 渲染成功 ID={r_id} 来源={source} -> {rel_pdf_path}"
+                    else:
+                        item_status = f"[-] 渲染成功但数据库写回失败 ID={r_id} 来源={source} -> {rel_pdf_path}"
                 else:
                     with self.lock:
                         self.processed += 1
@@ -1739,7 +1776,10 @@ def _restore_orphans_from_root(db_path, pdf_base, args):
                 while os.path.exists(dst_path):
                     dst_path = os.path.join(year_dir, f"{name}_{counter}{ext}")
                     counter += 1
-            restore_plans.append((full_path, dst_path, filename, target_year))
+            # 记录当前文件名对应的数据库记录，移动后必须同步 pdf_path，
+            # 否则文件被移走而库里仍指向 pdf/<旧文件名>，形成断链。
+            restore_ids = [row[0] for row in db_by_filename.get(filename.lower(), [])]
+            restore_plans.append((full_path, dst_path, filename, target_year, restore_ids))
         elif fn_date == "Unknown_Date":
             skipped.append((filename, "文件中日期为 Unknown_Date，无法确定年份"))
             no_match.append((filename, "文件中日期为 Unknown_Date"))
@@ -1755,7 +1795,7 @@ def _restore_orphans_from_root(db_path, pdf_base, args):
 
     if restore_plans:
         print("\n[*] 以下文件可恢复到对应年份文件夹:")
-        for src, dst, fn, year in restore_plans:
+        for src, dst, fn, year, _ids in restore_plans:
             print(f"  {fn} -> {year}/{os.path.basename(dst)}")
 
     if no_match:
@@ -1789,17 +1829,25 @@ def _restore_orphans_from_root(db_path, pdf_base, args):
     # 6. 执行移动
     print("[*] 正在移动文件...")
     moved_count = 0
-    for src_path, dst_path, filename, year in restore_plans:
+    for src_path, dst_path, filename, year, restore_ids in restore_plans:
         try:
             dst_dir = os.path.dirname(dst_path)
             if not os.path.exists(dst_dir):
                 os.makedirs(dst_dir, exist_ok=True)
             os.rename(src_path, dst_path)
+            if restore_ids:
+                new_rel = to_relative_path(dst_path)
+                placeholders = ",".join("?" for _ in restore_ids)
+                cursor.execute(
+                    f"UPDATE resources SET pdf_path = ? WHERE id IN ({placeholders})",
+                    [new_rel] + restore_ids,
+                )
             print(f"  [+] 已移动: {filename} -> {year}/{os.path.basename(dst_path)}")
             moved_count += 1
         except Exception as e:
             print(f"  [-] 移动失败 {filename}: {e}")
 
+    conn.commit()
     print(f"\n[+] 成功移动 {moved_count}/{len(restore_plans)} 个文件。")
     conn.close()
 

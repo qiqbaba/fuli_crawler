@@ -202,8 +202,8 @@ def main():
     parser.add_argument(
         "--max-failed-pages",
         type=int,
-        default=5,
-        help="连续失败/未提取到有效项的熔断阈值页数 (默认: 5)"
+        default=None,
+        help="连续失败/未提取到有效项的熔断阈值页数 (默认: 各爬虫自身默认值 5)"
     )
     
     args = parser.parse_args()

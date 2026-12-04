@@ -284,9 +284,11 @@ class PDFGenerator:
                     if pat.search(url):
                         route.abort()
                         return
-                route.continue_()
+                route.fallback()
 
-            # 注册在已有路由之后——非广告请求会 continue_ 到后面的处理器
+            # 注册在图片代理路由之后（Playwright 按后注册先执行）。
+            # 放行时必须用 fallback() 交给下一个处理器；continue_() 会直接发往网络，
+            # 使先注册的图片代理路由永远收不到请求。
             page.route("**/*", ad_blocker)
         except Exception as e:
             logger.warning("注册广告拦截路由异常: %s", e)

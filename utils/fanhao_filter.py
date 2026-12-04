@@ -177,12 +177,14 @@ def is_valid_fanhao(fanhao_candidate: str, title: str, is_special_av: bool = Fal
         return False
     if prefix in BLACKLIST_WORDS:
         return False
-    if len(prefix) < 2 or len(prefix) > 6:
-        return False
     if not prefix.isalpha():
-        # 如果前缀含数字，必须符合特定番号格式如 259LUXU, 200GANA 等
+        # 如果前缀含数字，必须符合特定番号格式如 259LUXU, 200GANA 等。
+        # 这类前缀长度为 7-9（如 259LUXU），不能套用纯字母前缀的 2-6 长度限制，
+        # 否则 UNCENSORED_LEAK_REGEX 匹配到的结果永远无法通过校验。
         if not re.match(r'^\d{1,4}[A-Z]{3,5}$', prefix):
             return False
+    elif len(prefix) < 2 or len(prefix) > 6:
+        return False
 
     # 5. 数字部分校验
     clean_num_match = re.match(r'^\d+', num_str)

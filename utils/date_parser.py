@@ -66,8 +66,13 @@ def parse_date(date_str):
     if match_short:
         month_val = int(match_short.group(1))
         day_val = int(match_short.group(2))
-        safe_d = _safe_date(now.year, month_val, day_val)
+        # 列表页日期只有 MM-DD 时按“最近的过去日期”推断：若落在今天之后，
+        # 说明是去年发布的，否则 1 月抓到的 12-28 会被标成未来日期并落错年份目录。
+        target_year = now.year
+        if (month_val, day_val) > (now.month, now.day):
+            target_year -= 1
+        safe_d = _safe_date(target_year, month_val, day_val)
         if safe_d:
-            return str(now.year), safe_d
+            return str(target_year), safe_d
         
     return "Unknown_Year", "Unknown_Date"

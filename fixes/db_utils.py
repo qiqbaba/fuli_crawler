@@ -32,7 +32,6 @@ import csv
 import json
 import os
 import re
-import shutil
 import sqlite3
 import sys
 from datetime import datetime
@@ -489,7 +488,18 @@ def backup_db(db_path: str, prefix_tag: str = "") -> str:
     tag = f"_{prefix_tag}" if prefix_tag else ""
     backup_path = f"{db_path}.bak{tag}_{timestamp}"
     try:
-        shutil.copy2(db_path, backup_path)
+        # resources 库使用 WAL 模式，最近提交的数据可能还在 -wal 文件里。
+        # 直接 copy2 主库文件会丢失这部分事务，恢复后等于丢数据。
+        # 使用 SQLite 官方 backup API 生成一致性快照（自动包含 WAL 内容）。
+        src = sqlite3.connect(db_path, timeout=30)
+        try:
+            dst = sqlite3.connect(backup_path)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
         print(f"[+] 数据库备份成功: {backup_path}")
         return backup_path
     except Exception as e:

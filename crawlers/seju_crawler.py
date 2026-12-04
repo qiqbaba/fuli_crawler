@@ -272,8 +272,12 @@ class SejuCrawler(PlaywrightBaseCrawler):
         
         return data
 
-    def _generate_pdf_for_sub_page(self, current_url, pub_time, title):
-        """为子页面生成 PDF"""
+    def _generate_pdf_for_sub_page(self, current_url, pub_time, title, page=None):
+        """为子页面生成 PDF
+
+        传入 page 时直接复用已完成 Cloudflare 解盾并等待 networkidle 的页面，
+        避免重新导航拿到 "Just a moment..." 拦截页被打进 PDF（同时省一次整页加载）。
+        """
         if getattr(self, 'no_pdf', False):
             self.log.info("-> 启用了 no_pdf 模式，跳过 PDF 渲染和保存")
             return ""
@@ -282,7 +286,18 @@ class SejuCrawler(PlaywrightBaseCrawler):
             return ""
         
         pdf_date = pub_time if pub_time and pub_time != "Unknown_Date" else "Unknown_Date"
-        saved_path = self.retry_generate_pdf(current_url, pdf_date, title, no_proxy_last=True)
+        if page is not None:
+            # 复用页面时不能销毁线程资源（会把待渲染页面一起关掉），
+            # 也不需要直连兜底：page.pdf 只做本地渲染，不再发起新的导航请求。
+            saved_path = self.retry_generate_pdf(
+                page, pdf_date, title, no_proxy_last=False, destroy_on_retry=False
+            )
+            if not saved_path:
+                # 页面已崩溃/被关闭等极端情况下，回退到重新导航（旧的兜底路径）
+                self.log.warning("复用已解盾页面生成 PDF 失败，回退为重新导航生成...")
+                saved_path = self.retry_generate_pdf(current_url, pdf_date, title, no_proxy_last=True)
+        else:
+            saved_path = self.retry_generate_pdf(current_url, pdf_date, title, no_proxy_last=True)
         return saved_path
 
     def process_sub_page_if_needed(self, raw_item, idx):
@@ -304,7 +319,7 @@ class SejuCrawler(PlaywrightBaseCrawler):
         is_external = self.target_domain not in parsed_url.netloc
 
         if current_url != sub_url:
-            if self.db_manager.check_url_exists(current_url) and not self.is_test:
+            if self.db_manager.check_url_exists(current_url, source=self.source_name) and not self.is_test:
                 self.log.info("[%s] 重定向后的真实网址已存在，跳过抓取: %s", idx, current_url)
                 if sub_page:
                     try:
@@ -319,7 +334,9 @@ class SejuCrawler(PlaywrightBaseCrawler):
 
             # 针对内部网页，使用当前的 Playwright 页面生成 PDF
             if not is_external:
-                saved_path = self._generate_pdf_for_sub_page(current_url, data['publish_time'], data['title'])
+                saved_path = self._generate_pdf_for_sub_page(
+                    current_url, data['publish_time'], data['title'], page=sub_page
+                )
                 data['pdf_path'] = saved_path
             else:
                 self.log.info("-> 外部网站，已跳过 PDF 保存")

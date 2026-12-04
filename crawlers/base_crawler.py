@@ -2223,7 +2223,9 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
             try:
                 response = requests.get(download_url, headers=headers, timeout=15, proxies=proxies, impersonate="chrome120")
                 if response.status_code == 200:
-                    clean_html = self.decrypt_html(response.text)
+                    # decrypt_html 在页面不含超长 Base64 密文时返回 None（如明文下载页），
+                    # 直接交给 re.search 会抛 TypeError 导致磁力永远提取不到，这里回退到原始响应。
+                    clean_html = self.decrypt_html(response.text) or response.text
                     magnet_match = re.search(r"magnet:\?xt=urn:btih:[A-Za-z0-9]+", clean_html)
                     if magnet_match:
                         return magnet_match.group(0)

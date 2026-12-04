@@ -7,10 +7,11 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 from typing import Any, Dict
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -20,6 +21,15 @@ from . import artifacts, cloud_probe, db, jobs, thumbs
 from .registry import tool_catalog
 
 app = FastAPI(title="资源库工作台 API", version="0.1.0")
+
+
+@app.exception_handler(sqlite3.OperationalError)
+def sqlite_busy_handler(request: Request, exc: sqlite3.OperationalError) -> JSONResponse:
+    """维护任务（VACUUM/去重/清洗）长时间持有写锁时，读接口返回 503 而不是 500。"""
+    return JSONResponse(
+        status_code=503,
+        content={"detail": f"数据库繁忙，请稍后重试: {exc}"},
+    )
 
 
 @app.get("/api/health")

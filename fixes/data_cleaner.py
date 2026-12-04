@@ -130,20 +130,25 @@ def sync_supabase_links(changes: List[Tuple[int, str, str, str]]) -> None:
 
     success = 0
     failed = 0
+    skipped = 0
     for idx, (row_id, url, old_link, new_link) in enumerate(changes, 1):
         if not url:
             continue
         try:
-            client.table("resources").update(
+            resp = client.table("resources").update(
                 {"resource_link": new_link}
             ).eq("url", url).execute()
-            success += 1
+            # 影响 0 行（云端不存在该 url）不能计为成功
+            if resp.data:
+                success += 1
+            else:
+                skipped += 1
         except Exception as e:
             failed += 1
             print_error(f"Supabase 更新失败 (url={url[:60]}...): {e}")
         if idx % 200 == 0:
-            print_step(f"Supabase 进度: {idx}/{len(changes)} (成功 {success}, 失败 {failed})")
-    print_success(f"Supabase 同步完成: 成功 {success} 条, 失败 {failed} 条")
+            print_step(f"Supabase 进度: {idx}/{len(changes)} (成功 {success}, 跳过 {skipped}, 失败 {failed})")
+    print_success(f"Supabase 同步完成: 成功 {success} 条, 跳过 {skipped} 条, 失败 {failed} 条")
 
 
 def sync_dynamodb_links(changes: List[Tuple[int, str, str, str]]) -> None:
@@ -735,7 +740,9 @@ def run_fetch_sizes(args) -> None:
 
     if watch:
         _darklyn_run_watchdog(db_path=db_path, concurrency=concurrency, interval=interval, limit=limit)
-    elif apply_db and not retry and limit == 0:
+    elif getattr(args, "apply", False) and not getattr(args, "run", False) and not retry and limit == 0:
+        # 仅显式 --apply（只写回已有结果）才走快捷路径。
+        # --run 的帮助语义是“执行抓取并写回数据库”，旧实现会误判为只写库，导致一条都不抓。
         _darklyn_apply_to_db(db_path=db_path)
     else:
         _darklyn_run_fetch(db_path=db_path, limit=limit, concurrency=concurrency, retry=retry)
@@ -797,6 +804,7 @@ def run_fetch_empty_links(args) -> None:
     from utils.browser_manager import create_browser_context
 
     success_count = 0
+    ok = True
     try:
         with sync_playwright() as p:
             browser, context = create_browser_context(p)
@@ -829,9 +837,13 @@ def run_fetch_empty_links(args) -> None:
             browser.close()
     except Exception as e:
         print_error(f"运行出错: {e}")
+        ok = False
     finally:
         conn.close()
+    if ok:
         print_success(f"修复完成！共成功回填了 {success_count} 条记录。")
+    else:
+        print_warning(f"运行已中止（Playwright/数据库异常），本次仅回填 {success_count} 条记录。")
 
 
 # ===================================================================

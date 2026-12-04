@@ -147,6 +147,32 @@ def create_job(tool_id: str, raw_params: Dict[str, Any]) -> Job:
     return job
 
 
+def _terminate_process_tree(proc: subprocess.Popen) -> None:
+    """结束子进程及其全部后代进程。
+
+    Windows 下 proc.terminate() 只结束 bridge.worker 本身，Playwright 的
+    node driver / Chromium 会变成孤儿继续运行，并可能持有 stdout 管道，
+    导致 _execute 的读取循环永远等不到 EOF，任务卡在 cancelling 状态。
+    """
+    if proc is None or proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+            return
+        except Exception:
+            pass
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+
+
 def _execute(job: Job) -> None:
     payload = job.params
     command = [
@@ -186,10 +212,7 @@ def _execute(job: Job) -> None:
         job.started_at = time.time()
 
     if cancelled_before_start:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
+        _terminate_process_tree(proc)
 
     code = -1
     try:
@@ -203,7 +226,7 @@ def _execute(job: Job) -> None:
         job.append(f"[任务异常] {exc}")
         if proc.poll() is None:
             try:
-                proc.terminate()
+                _terminate_process_tree(proc)
                 proc.wait(timeout=5)
             except Exception:
                 pass
@@ -237,10 +260,7 @@ def cancel_job(job_id: str) -> Optional[Job]:
         job.status = "cancelling"
         proc = job.proc
     if proc is not None and proc.poll() is None:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
+        _terminate_process_tree(proc)
     return job
 
 

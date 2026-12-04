@@ -192,8 +192,11 @@ class GcbtCrawler(PlaywrightBaseCrawler):
                     url=sub_url,
                     pdf_path=''
                 )
-                data['size'] = size
-                data['resource_format'] = fmt
+                # 正则未匹配时 size/fmt 为空串，不能覆盖 clean_common_metadata 已从标题解析出的值
+                if size:
+                    data['size'] = size
+                if fmt:
+                    data['resource_format'] = fmt
                 data['source'] = self.source_name
                 return True, data
 
@@ -214,9 +217,11 @@ class GcbtCrawler(PlaywrightBaseCrawler):
             pdf_path=pdf_path
         )
         
-        # 覆盖精细匹配的字段
-        data['size'] = size
-        data['resource_format'] = fmt
+        # 覆盖精细匹配的字段（仅在详情页确实解析到值时覆盖，避免冲掉标题解析结果）
+        if size:
+            data['size'] = size
+        if fmt:
+            data['resource_format'] = fmt
         data['source'] = self.source_name
         
         return is_existing, data

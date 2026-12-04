@@ -242,13 +242,18 @@ def plan_duplicate_deletions(
         link = (rec.get("resource_link") or "").strip().lower()
         return "http://" in link or "https://" in link or link.startswith("http")
 
+    def has_valuable_non_http_link(rec: Dict[str, Any]) -> bool:
+        """非 HTTP 的优质链接（如 magnet/ed2k）；空链接不算优质，不能因其存在而删掉有链接的记录。"""
+        link = (rec.get("resource_link") or "").strip()
+        return bool(link) and not is_http_link(rec)
+
     for group in groups.values():
         group_sorted = sorted(group, key=lambda r: int(r.get("id", 0) or 0))
         with_pdf = [r for r in group_sorted if (r.get("pdf_path") or "").strip()]
         without_pdf = [r for r in group_sorted if not (r.get("pdf_path") or "").strip()]
 
         with_http = [r for r in group_sorted if is_http_link(r)]
-        without_http = [r for r in group_sorted if not is_http_link(r)]
+        without_http = [r for r in group_sorted if has_valuable_non_http_link(r)]
 
         group_del_ids: List[int] = []
 
@@ -274,7 +279,7 @@ def plan_duplicate_deletions(
                 # 所有含 HTTP 的重复记录均加入待删除列表；非 HTTP 优质记录全量保留
                 for rec in with_http:
                     group_del_ids.append(int(rec.get("id", 0) or 0))
-            else:
+            elif with_http:
                 # 组内所有记录均为 HTTP 链接：
                 # 为防止整组删除导致资源丢失，按保留策略保留 1 条，仅将其余冗余的 HTTP 副本加入待删除列表
                 ids_sorted = sorted(int(r.get("id", 0) or 0) for r in with_http)
@@ -287,7 +292,7 @@ def plan_duplicate_deletions(
             # 默认完整去重模式：每组只保留唯一一条记录
             # 优先级打分：优先含 PDF 记录 > 优先非 HTTP 链接 (如磁力) > 按最新/最旧 ID
             candidates = with_pdf if with_pdf else group_sorted
-            non_http_candidates = [r for r in candidates if not is_http_link(r)]
+            non_http_candidates = [r for r in candidates if has_valuable_non_http_link(r)]
             if non_http_candidates:
                 candidates = non_http_candidates
             ids_sorted = sorted(int(r.get("id", 0) or 0) for r in candidates)

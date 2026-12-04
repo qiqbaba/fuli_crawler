@@ -110,11 +110,16 @@ def connect():
 
 
 _indexes_ready = False
+_indexes_retry_after = 0.0
 
 
 def _ensure_indexes() -> None:
-    global _indexes_ready
+    global _indexes_ready, _indexes_retry_after
     if _indexes_ready or not os.path.exists(get_db_path()):
+        return
+    # 维护任务持锁期间 CREATE INDEX 会等待 timeout（15s）后失败；
+    # 原实现失败后不记录状态，导致每个请求都重复阻塞 15 秒。这里加 60 秒退避。
+    if time.monotonic() < _indexes_retry_after:
         return
     try:
         with connect() as conn:
@@ -123,7 +128,7 @@ def _ensure_indexes() -> None:
             conn.commit()
         _indexes_ready = True
     except sqlite3.Error:
-        pass
+        _indexes_retry_after = time.monotonic() + 60
 
 
 def _is_allowed_pdf_path(path: str) -> bool:

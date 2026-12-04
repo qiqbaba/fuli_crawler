@@ -535,14 +535,26 @@ def execute_dedup_plans(
         # 批量更新数据库引用（同时兼容绝对路径、相对路径与斜杠差异）
         cursor.execute("SELECT id, pdf_path FROM resources WHERE pdf_path IS NOT NULL AND pdf_path != ''")
         path_rows = cursor.fetchall()
-        for old_rel, new_rel in global_redirect_map.items():
-            old_rel_slash = old_rel.replace("\\", "/")
-            old_rel_bslash = old_rel.replace("/", "\\")
 
-            for rid, p_val in path_rows:
-                if p_val in (old_rel, old_rel_slash, old_rel_bslash) or to_relative_path(p_val) == old_rel:
-                    cursor.execute("UPDATE resources SET pdf_path = ? WHERE id = ?", (new_rel, rid))
-                    updated_records += cursor.rowcount
+        # 先把数据库路径按 to_relative_path 归一化建立索引，再按重定向键直接查表。
+        # 原实现是「每个重定向键都遍历整张表」，在 20 万级记录 + 上千个重复文件时
+        # 复杂度会变成 O(重定向数 × 记录数)，单个去重任务要跑数小时。
+        ids_by_rel = defaultdict(list)
+        for rid, p_val in path_rows:
+            ids_by_rel[to_relative_path(p_val)].append(rid)
+
+        for old_rel, new_rel in global_redirect_map.items():
+            target_ids = ids_by_rel.pop(old_rel.replace("\\", "/"), None)
+            if not target_ids:
+                continue
+            for start in range(0, len(target_ids), 500):
+                chunk = target_ids[start:start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                cursor.execute(
+                    f"UPDATE resources SET pdf_path = ? WHERE id IN ({placeholders})",
+                    [new_rel, *chunk],
+                )
+                updated_records += cursor.rowcount
 
         conn.commit()
         stats["db_records_redirected"] = updated_records
@@ -783,6 +795,13 @@ def run_pdf_dedup(
                 seen_duplicate_paths.add(d.path)
             p.duplicates = filtered_dups
             p.reclaim_bytes = sum(d.size for d in filtered_dups)
+            # redirect_map 在构造时基于原始 duplicates 生成；过滤后必须同步重建，
+            # 否则被保护/已处理而保留下来的文件，其数据库引用仍会被错误改写。
+            p.redirect_map = {
+                d.rel_path: p.primary.rel_path
+                for d in filtered_dups
+                if d.rel_path != p.primary.rel_path
+            }
             unique_plans.append(p)
 
     # 3. 默认导出独立 .db 数据库审计文件
@@ -855,7 +874,11 @@ def interactive_menu():
             else:
                 print_step("操作已取消。")
         elif choice == "6":
-            run_pdf_dedup(mode="all", run=True, trash=True, export_db=True, export_csv=True)
+            # 与选项 5 一样属于破坏性操作（移动文件 + 重写数据库引用），必须先确认
+            if confirm_action("\n[!] 警告: 将把多余的重复 PDF 移入隔离回收站并同步纠偏数据库！确认继续?", default=False):
+                run_pdf_dedup(mode="all", run=True, trash=True, export_db=True, export_csv=True)
+            else:
+                print_step("操作已取消。")
         else:
             print_warning("无效的序号。")
 

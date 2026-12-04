@@ -108,6 +108,8 @@ def sync_data(db_path: str = None, do_backup: bool = True, delete_cloud: bool = 
     last_id = 0
     batch_size = 1000
     total_fetched = 0
+    skipped_no_url = 0
+    failed_batches = 0
     synced_ids = []
 
     initial_local_count = get_row_count(local_conn)
@@ -137,35 +139,46 @@ def sync_data(db_path: str = None, do_backup: bool = True, delete_cloud: bool = 
 
         insert_tuples = []
         for item in data_list:
+            url = item.get('url') or ''
+            if not url:
+                # 本地唯一索引建在 url 上，SQLite 允许唯一索引存在多个 NULL，
+                # 空 url 记录每次同步都会被重复插入，直接跳过并计数。
+                skipped_no_url += 1
+                continue
             insert_tuples.append((
-                item.get('title'),
+                # 本地表 title/resource_link 为 NOT NULL，云端 NULL 会让整批
+                # executemany 抛 IntegrityError 并中断同步，这里统一归一成空串。
+                item.get('title') or '',
                 item.get('publish_time'),
                 item.get('category'),
-                item.get('resource_link'),
+                item.get('resource_link') or '',
                 item.get('pikpak_link'),
                 item.get('size'),
                 item.get('resource_format'),
-                item.get('link_type', ''),
-                item.get('url'),
-                item.get('pdf_path', ''),
+                item.get('link_type') or '',
+                url,
+                item.get('pdf_path') or '',
                 item.get('source')
             ))
             synced_ids.append(item.get('id'))
 
-        try:
-            cursor = local_conn.cursor()
-            cursor.execute("BEGIN TRANSACTION")
-            cursor.executemany('''
-                INSERT OR IGNORE INTO resources (
-                    title, publish_time, category, resource_link, pikpak_link, 
-                    size, resource_format, link_type, url, pdf_path, source
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ''', insert_tuples)
-            local_conn.commit()
-        except Exception as e:
-            local_conn.rollback()
-            print(f"[-] 批量写入本地 SQLite 失败: {e}")
-            sys.exit(1)
+        if insert_tuples:
+            try:
+                cursor = local_conn.cursor()
+                cursor.execute("BEGIN TRANSACTION")
+                cursor.executemany('''
+                    INSERT OR IGNORE INTO resources (
+                        title, publish_time, category, resource_link, pikpak_link, 
+                        size, resource_format, link_type, url, pdf_path, source
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', insert_tuples)
+                local_conn.commit()
+            except Exception as e:
+                local_conn.rollback()
+                # 单批失败不应终止整个同步流程（已提交的批次是有效的，
+                # 直接 exit 会留下半同步状态且无法继续补齐剩余数据）。
+                failed_batches += 1
+                print(f"[-] 批量写入本地 SQLite 失败（已跳过该批）: {e}")
 
         last_id = data_list[-1]['id']
 
@@ -179,6 +192,10 @@ def sync_data(db_path: str = None, do_backup: bool = True, delete_cloud: bool = 
     print(f"  本地新增合并数     : {local_added} 条")
     print(f"  本地重复忽略数     : {local_ignored} 条")
     print(f"  当前本地总记录数   : {final_local_count} 条")
+    if skipped_no_url:
+        print(f"  跳过空 url 记录数  : {skipped_no_url} 条")
+    if failed_batches:
+        print(f"  写入失败批次数     : {failed_batches} 批")
     print("=" * 50 + "\n")
 
     local_conn.close()

@@ -221,6 +221,15 @@ class ProxyVerifier:
                         except Exception:
                             proxy["fail_count"] = proxy.get("fail_count", 0) + 1
                             proxy["score"] = proxy.get("success_count", 0) - 3 * proxy["fail_count"]
+                        finally:
+                            # ClientSession 只负责关闭它自己创建的 connector；外部传入的
+                            # connector 必须显式关闭，否则每个被验证的代理都会泄漏一个
+                            # TCPConnector/ProxyConnector 及其连接池。
+                            if connector is not None and not connector.closed:
+                                try:
+                                    await connector.close()
+                                except Exception:
+                                    pass
                     except asyncio.CancelledError:
                         break
                     except Exception:

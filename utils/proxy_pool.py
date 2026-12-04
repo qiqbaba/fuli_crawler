@@ -208,7 +208,10 @@ class ProxyPool:
                     "valid_sources": valid_sources_set
                 }
                 self._proxies.append(p)
-                if p["last_verified"] and p["last_verified"] > 0:
+                # 运行期熔断（失败 >= 2 次或评分 <= -3）的代理虽然 last_verified 仍 > 0，
+                # 但不应在进程重启后被重新当成可用代理，否则熔断形同虚设。
+                circuit_open = (p.get("fail_count") or 0) >= 2 or (p.get("score") or 0.0) <= -3.0
+                if p["last_verified"] and p["last_verified"] > 0 and not circuit_open:
                     self._working_proxies.append(p.copy())
 
             conn.close()
@@ -321,6 +324,14 @@ class ProxyPool:
                     conn.rollback()
                 except Exception:
                     pass
+        finally:
+            # 异常分支也必须关闭连接：Windows 下未关闭的句柄会一直占用
+            # proxy_cache.db，后续写入/CI 缓存打包都会失败。
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def _flush_pending_save(self):
         """在合适的同步点强制执行所有挂起的延迟写入"""
@@ -386,7 +397,15 @@ class ProxyPool:
 
         # 调用 fetcher 获取新抓取的代理
         fetched_list = self.fetcher.fetch_all()
-        
+
+        # 免费代理源全部超时/被墙时会返回空列表。此时若直接覆盖 self._proxies，
+        # 会把上一轮验证可用的代理全部丢掉，并且 _last_fetch_time 被刷新为当前时间，
+        # 导致整个缓存周期（默认 12 小时）内都不再重试抓取，本次运行彻底没有代理。
+        # 因此抓取结果为空时保留现有候选池，也不更新抓取时间，让后续补给仍会重试。
+        if not fetched_list:
+            logger.warning("本次未从代理源抓取到任何代理，保留现有 %s 个候选代理", len(self._proxies))
+            return len(self._proxies)
+
         # 2. 对抓取出的代理继承原有历史积分状态与验证时间
         all_proxies = {}
         for proxy in fetched_list:
@@ -539,6 +558,20 @@ class ProxyPool:
                 return len(self._working_proxies)
         else:
             # 兼容原有的同步阻塞验证逻辑
+            with self._lock:
+                already_verifying = self._is_verifying
+            if already_verifying:
+                # 后台冲刺验证线程可能仍在运行（on_start 场景）。此时再启动一轮同步验证，
+                # 两个线程会同时 sort/修改 self._proxies 并互相覆盖 _working_proxies，
+                # 导致计数丢失和可用代理被清空。这里等待其结束并复用现有结果。
+                logger.info("检测到后台代理验证仍在进行，等待其完成后再返回...")
+                for _ in range(120):
+                    with self._lock:
+                        if not self._is_verifying:
+                            break
+                    time.sleep(0.5)
+                with self._lock:
+                    return len(self._working_proxies)
             with self._lock:
                 self._is_verifying = True
             try:
@@ -790,7 +823,9 @@ class ProxyPool:
 
         for p in self._proxies:
             addr = p.get("address", "")
-            if addr and (addr == clean_url or clean_url.endswith(addr) or f"{p.get('protocol')}://{addr}" == proxy_url):
+            # 必须精确匹配 host:port。旧实现使用 endswith，会让
+            # "13.1.2.3:80" 误命中 "3.1.2.3:80"，把成败记到其它代理头上。
+            if addr and (addr == clean_url or f"{p.get('protocol')}://{addr}" == proxy_url):
                 return p
         return None
 
@@ -806,10 +841,12 @@ class ProxyPool:
             return
 
         with self._lock:
-            # 清除所有线程中对此失败代理的绑定，防止其他线程继续复用坏代理
+            # 清除所有线程中对此失败代理的绑定，防止其他线程继续复用坏代理。
+            # 同样必须归一化后精确比较，避免后缀相同的不同代理互相误伤。
+            target_addr = proxy_url.split("://", 1)[-1].split("@", 1)[-1]
             tids_to_unbind = [
                 tid for tid, p_url in self._thread_proxy_map.items()
-                if p_url == proxy_url or proxy_url.endswith(p_url) or p_url.endswith(proxy_url)
+                if p_url.split("://", 1)[-1].split("@", 1)[-1] == target_addr
             ]
             for tid in tids_to_unbind:
                 del self._thread_proxy_map[tid]
@@ -823,10 +860,16 @@ class ProxyPool:
                 if source and isinstance(p.get("valid_sources"), set):
                     p["valid_sources"].discard(source)
 
-                # 失败 2 次以上或扣分低于 -3.0，立即从 working_proxies 中剔除熔断
+                # 失败 2 次以上或扣分低于 -3.0，立即从 working_proxies 中剔除熔断。
+                # _working_proxies 里的元素可能是 _load_cache 生成的浅拷贝，且上面刚把
+                # fail_count / score 改成新值，用 dict 相等（p in list）永远匹配不到，
+                # 坏代理会一直留在可用池里被反复分配。这里改为按 (protocol, address) 剔除。
                 if p.get("fail_count", 0) >= 2 or p.get("score", 0.0) <= -3.0:
-                    if p in self._working_proxies:
-                        self._working_proxies.remove(p)
+                    proxy_key = (p.get("protocol"), p.get("address"))
+                    self._working_proxies = [
+                        w for w in self._working_proxies
+                        if (w.get("protocol"), w.get("address")) != proxy_key
+                    ]
 
         logger.debug("代理 %s 汇报失败，已降低评分并更新熔断状态", proxy_url)
         self._save_cache_delayed()

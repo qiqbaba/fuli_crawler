@@ -461,9 +461,12 @@ def delete_all_objects(client, objects, dry_run=False, max_workers=10):
         return 0, 0
 
     if dry_run:
-        print(f"\n[*] 模拟运行模式，以下文件将被删除：")
-        for obj in objects:
+        print(f"\n[*] 模拟运行模式，以下文件将被删除（共 {total} 个）：")
+        # 前缀下可能有十万级对象，逐行输出会把父进程日志缓冲区里的统计结论全部冲掉
+        for obj in objects[:200]:
             print(f"  {obj['key']}  ({format_size(obj['size'])})")
+        if total > 200:
+            print(f"  ... 其余 {total - 200} 个文件已省略")
         return 0, 0
 
     batch_size = 1000

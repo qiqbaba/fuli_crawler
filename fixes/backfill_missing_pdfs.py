@@ -237,8 +237,12 @@ class PDFBackfiller:
             for attempt in range(3):
                 try:
                     update_resp = self.db.client.table('resources').update({'pdf_path': r2_path}).eq('id', rec_id).execute()
-                    if update_resp.data or update_resp.count is None or update_resp.count > 0:
+                    # PostgREST 的 count 只有显式请求时才填充，默认恒为 None；
+                    # 旧判断 `count is None` 会把 0 行更新（id 不存在 / RLS 拒绝）也当成成功。
+                    if update_resp.data:
                         success = True
+                    else:
+                        logger.warning("[-] 更新 Supabase 未命中任何记录 ID=%s（PDF 已上传但未关联）", rec_id)
                     break
                 except Exception as upd_err:
                     if attempt < 2:

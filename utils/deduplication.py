@@ -212,8 +212,18 @@ class DynamoDBDeduplicationService:
             logger.info("AWS DynamoDB 表 %s 不存在，正在自动创建...", self.table_name)
             self.client.create_table(
                 TableName=self.table_name,
-                AttributeDefinitions=[{"AttributeName": "url", "AttributeType": "S"}],
+                AttributeDefinitions=[
+                    {"AttributeName": "url", "AttributeType": "S"},
+                    {"AttributeName": "resource_link", "AttributeType": "S"},
+                ],
                 KeySchema=[{"AttributeName": "url", "KeyType": "HASH"}],
+                # 建表时同时创建磁力链接 GSI。缺少该索引时 filter_existing_resource_links
+                # 会退化为每 5 分钟一次的全表 Scan，大表下极慢且消耗读容量。
+                GlobalSecondaryIndexes=[{
+                    "IndexName": "resource_link-index",
+                    "KeySchema": [{"AttributeName": "resource_link", "KeyType": "HASH"}],
+                    "Projection": {"ProjectionType": "KEYS_ONLY"},
+                }],
                 BillingMode="PAY_PER_REQUEST"
             )
             # 等待表激活
@@ -567,8 +577,8 @@ class DynamoDBDeduplicationService:
     def _async_put_item(self, url, resource_link):
         """实际在线程池中运行的 DynamoDB 写入任务"""
         item = {"url": {"S": url}}
-        # 针对 GSI resource_link-index（最大限制 2048 字节），超长则跳过写入索引字段，避免 ValidationException
-        if resource_link and len(resource_link.encode('utf-8')) <= 2048:
+        # 针对 GSI resource_link-index（DynamoDB 键属性上限 1024 字节），超长则跳过写入索引字段，避免 ValidationException
+        if resource_link and len(resource_link.encode('utf-8')) <= 1024:
             item["resource_link"] = {"S": resource_link}
 
         try:
