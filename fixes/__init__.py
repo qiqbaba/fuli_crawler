@@ -31,117 +31,80 @@
 
 5. db_utils.py: 共享数据库与维护基础设施公共库
    - 提供环境初始化、控制台编码配置、数据库连接、备份、表字段探测、相对路径转换及 VACUUM 压缩等公共函数
+
+注意：所有导出符号均通过 __getattr__ 惰性加载。历史实现会在导入 fixes 包时
+无条件 import 全部子模块，导致 `python -m fixes.xxx` 触发
+"found in sys.modules after import of package 'fixes'" 的 RuntimeWarning，
+并在仅仅导入 fixes.db_utils 时也执行各脚本的模块级目录创建等副作用。
 """
 
-from fixes.db_utils import (
-    setup_fixes_module,
-    get_connection,
-    get_columns,
-    get_total_count,
-    get_db_path,
-    resolve_pdf_path,
-    backup_db,
-    format_size,
-    vacuum_db,
-    get_export_dir,
-    get_timestamp,
-    export_records_to_db,
-    export_to_csv,
-    export_to_json,
-    delete_records_cascade_pdf,
-    print_banner,
-    print_section,
-    print_step,
-    print_success,
-    print_warning,
-    print_error,
-    confirm_action,
-    pause_for_user,
-)
-from fixes.pdf_dedup import (
-    run_pdf_dedup,
-    scan_all_physical_pdfs,
-    find_hash_duplicates,
-    find_name_variant_duplicates,
-    find_db_pdf_duplicates,
-    export_dedup_db,
-    export_dedup_csv,
-)
-from fixes.pdf_maintenance import (
-    MissingPDFDownloader,
-    run_associate,
-    run_rebuild,
-    run_check_dates,
-    run_fix_names_and_paths,
-    run_clean_missing_records,
-)
-from fixes.data_cleaner import (
-    run_clean_noise,
-    run_replace_domain,
-    run_upgrade_db,
-    run_fetch_sizes,
-    run_fetch_empty_links,
-)
-from fixes.record_filter import (
-    run_duplicates_cli,
-    run_fanhao_cli,
-    get_all_duplicates,
-    scan_fanhao_records,
-)
-
-__all__ = [
+_LAZY_EXPORTS = {
     # db_utils
-    "setup_fixes_module",
-    "get_connection",
-    "get_columns",
-    "get_total_count",
-    "get_db_path",
-    "resolve_pdf_path",
-    "backup_db",
-    "format_size",
-    "vacuum_db",
-    "get_export_dir",
-    "get_timestamp",
-    "export_records_to_db",
-    "export_to_csv",
-    "export_to_json",
-    "delete_records_cascade_pdf",
-    "print_banner",
-    "print_section",
-    "print_step",
-    "print_success",
-    "print_warning",
-    "print_error",
-    "confirm_action",
-    "pause_for_user",
+    "setup_fixes_module": "fixes.db_utils",
+    "get_connection": "fixes.db_utils",
+    "get_columns": "fixes.db_utils",
+    "get_total_count": "fixes.db_utils",
+    "get_db_path": "fixes.db_utils",
+    "resolve_pdf_path": "fixes.db_utils",
+    "backup_db": "fixes.db_utils",
+    "format_size": "fixes.db_utils",
+    "vacuum_db": "fixes.db_utils",
+    "get_export_dir": "fixes.db_utils",
+    "get_timestamp": "fixes.db_utils",
+    "export_records_to_db": "fixes.db_utils",
+    "export_to_csv": "fixes.db_utils",
+    "export_to_json": "fixes.db_utils",
+    "delete_records_cascade_pdf": "fixes.db_utils",
+    "print_banner": "fixes.db_utils",
+    "print_section": "fixes.db_utils",
+    "print_step": "fixes.db_utils",
+    "print_success": "fixes.db_utils",
+    "print_warning": "fixes.db_utils",
+    "print_error": "fixes.db_utils",
+    "confirm_action": "fixes.db_utils",
+    "pause_for_user": "fixes.db_utils",
     # pdf_dedup
-    "run_pdf_dedup",
-    "scan_all_physical_pdfs",
-    "find_hash_duplicates",
-    "find_name_variant_duplicates",
-    "find_db_pdf_duplicates",
-    "export_dedup_db",
-    "export_dedup_csv",
+    "run_pdf_dedup": "fixes.pdf_dedup",
+    "scan_all_physical_pdfs": "fixes.pdf_dedup",
+    "find_hash_duplicates": "fixes.pdf_dedup",
+    "find_name_variant_duplicates": "fixes.pdf_dedup",
+    "find_db_pdf_duplicates": "fixes.pdf_dedup",
+    "export_dedup_db": "fixes.pdf_dedup",
+    "export_dedup_csv": "fixes.pdf_dedup",
     # pdf_maintenance
-    "MissingPDFDownloader",
-    "run_associate",
-    "run_rebuild",
-    "run_check_dates",
-    "run_fix_names_and_paths",
-    "run_clean_missing_records",
+    "MissingPDFDownloader": "fixes.pdf_maintenance",
+    "run_associate": "fixes.pdf_maintenance",
+    "run_rebuild": "fixes.pdf_maintenance",
+    "run_check_dates": "fixes.pdf_maintenance",
+    "run_fix_names_and_paths": "fixes.pdf_maintenance",
+    "run_clean_missing_records": "fixes.pdf_maintenance",
     # data_cleaner
-    "run_clean_noise",
-    "run_replace_domain",
-    "run_upgrade_db",
-    "run_fetch_sizes",
-    "run_fetch_empty_links",
+    "run_clean_noise": "fixes.data_cleaner",
+    "run_replace_domain": "fixes.data_cleaner",
+    "run_upgrade_db": "fixes.data_cleaner",
+    "run_fetch_sizes": "fixes.data_cleaner",
+    "run_fetch_empty_links": "fixes.data_cleaner",
     # record_filter
-    "run_duplicates_cli",
-    "run_fanhao_cli",
-    "get_all_duplicates",
-    "scan_fanhao_records",
-]
+    "run_duplicates_cli": "fixes.record_filter",
+    "run_fanhao_cli": "fixes.record_filter",
+    "get_all_duplicates": "fixes.record_filter",
+    "scan_fanhao_records": "fixes.record_filter",
+}
+
+__all__ = list(_LAZY_EXPORTS)
 
 
+def __getattr__(name):
+    """惰性导入子模块符号，避免导入 fixes 包时执行全部脚本的模块级副作用。"""
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    value = getattr(importlib.import_module(module_name), name)
+    globals()[name] = value
+    return value
 
 
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

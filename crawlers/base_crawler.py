@@ -520,6 +520,9 @@ class BaseCrawler:
         from utils.browser_factory import browser_factory
         results_dict = {}
         early_stop_triggered = False
+        # 必须在进入线程池前初始化：线程池创建/提交失败时 finally 之后的
+        # 结果收集与返回仍会引用该变量，否则抛 UnboundLocalError 掩盖原始异常。
+        failed_items = []
 
         try:
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -555,7 +558,6 @@ class BaseCrawler:
                             self.log.warning("工作线程自助清理资源失败: %s", e)
 
                 # 按预分配顺序遍历（Python 3.7+ 保持插入顺序），无需排序
-                failed_items = []
                 for idx, raw_item in items_to_process:
                     res = collected_results.get(idx)
                     if res is None:
@@ -1096,64 +1098,46 @@ class BaseCrawler:
 
             categories = self.get_categories()
             if categories:
-                # 多板块爬取模式
-                resume_category = None
-                resume_page = start_page
-
+                # 多板块爬取模式：断点状态按板块独立保存，因此必须逐个板块读取，
+                # 不能只在「第一个未完成板块」处决定续爬位置——否则位于断点板块
+                # 之后、但上一轮已完成的板块会被从 start_page 重新爬一遍。
+                all_states = {}
                 if resume:
-                    all_states = self.db_manager.load_crawl_state(self.source_name)
-                    if all_states:
-                        if "__all__" in all_states and all_states["__all__"].get("completed", False):
-                            self.log.info("[*] 检测到 %s 已完成全部爬取，跳过所有板块", self.source_name)
-                            self.db_manager.clear_crawl_state(self.source_name)
-                            self.log.info("[+] 已清除完成标记，下次运行将重新爬取")
-                            if is_test:
-                                self._run_test_mode(start_page)
-                            return
-                        
-                        for category in categories:
-                            state = all_states.get(category)
-                            if state:
-                                saved_page = state["page_num"]
-                                if saved_page <= end_page:
-                                    resume_category = category
-                                    resume_page = saved_page
-                                    self.log.info("[*] 检测到板块 %s 爬取断点，从第 %s 页继续", category, resume_page)
-                                    break
-                                self.log.info("[断点续爬] 板块 %s 已完成，跳过", category)
-                            else:
-                                resume_category = category
-                                resume_page = start_page
-                                self.log.info("[*] 板块 %s 无历史记录，从头开始爬取", category)
-                                break
-                        else:
-                            self.log.info("[*] 所有板块已完成，无需爬取")
-                            if is_test:
-                                self._run_test_mode(start_page)
-                            return
-                    else:
-                        self.log.info("[*] 未检测到历史断点，从头开始爬取")
+                    all_states = self.db_manager.load_crawl_state(self.source_name) or {}
+                    if all_states.get("__all__", {}).get("completed", False):
+                        self.log.info("[*] 检测到 %s 已完成全部爬取，跳过所有板块", self.source_name)
+                        self.db_manager.clear_crawl_state(self.source_name)
+                        self.log.info("[+] 已清除完成标记，下次运行将重新爬取")
+                        return
 
-                for idx, category in enumerate(categories):
+                skipped_completed = 0
+                crawled_any = False
+                for category in categories:
                     if self.circuit_breaker_tripped:
                         self.log.warning("[*] 熔断机制已触发，跳过后续板块: %s", category)
                         break
 
-                    if resume and resume_category is not None:
-                        category_index = categories.index(category)
-                        resume_index = categories.index(resume_category)
-                        if category_index < resume_index:
-                            self.log.info("\n[断点续爬] 板块 %s 已完成，跳过", category)
-                            continue
-                        if category == resume_category:
-                            actual_start = resume_page
+                    actual_start = start_page
+                    if resume:
+                        state = all_states.get(category)
+                        if state:
+                            try:
+                                saved_page = int(state.get("page_num") or start_page)
+                            except (TypeError, ValueError):
+                                saved_page = start_page
+                            if saved_page > end_page:
+                                self.log.info("\n[断点续爬] 板块 %s 已完成，跳过", category)
+                                if category not in self.completed_categories:
+                                    self.completed_categories.append(category)
+                                skipped_completed += 1
+                                continue
+                            actual_start = max(start_page, saved_page)
+                            self.log.info("[*] 检测到板块 %s 爬取断点，从第 %s 页继续", category, actual_start)
                         else:
-                            actual_start = start_page
-                    else:
-                        actual_start = start_page
+                            self.log.info("[*] 板块 %s 无历史记录，从头开始爬取", category)
 
-                    # 板块间冷却等待（非首个执行板块，平滑重置 CDN 频控窗口）
-                    if idx > 0:
+                    # 板块间冷却等待（仅在本轮确实爬过上一个板块时执行）
+                    if crawled_any:
                         cooldown_secs = random.uniform(10.0, 15.0)
                         self.log.info("\n[*] 上一板块已结束，执行板块间平滑冷却等待 %.1f 秒...", cooldown_secs)
                         time.sleep(cooldown_secs)
@@ -1161,16 +1145,19 @@ class BaseCrawler:
                     self.before_category_crawl(category)
                     self.log.info("\n[*] ================= 开始爬取板块: %s (起始页码: %s) =================", category, actual_start)
                     self._crawl_pages(actual_start, end_page, max_workers, class_name=category)
+                    crawled_any = True
                     
                     if category not in self.failed_categories:
-                        self.completed_categories.append(category)
+                        if category not in self.completed_categories:
+                            self.completed_categories.append(category)
 
                     if self.circuit_breaker_tripped:
                         self.log.warning("[*] 触发全局熔断，中止全部后续板块爬取")
                         break
 
-                    if resume and category == resume_category:
-                        resume_category = None
+                if resume and skipped_completed == len(categories):
+                    self.log.info("[*] 所有板块已完成，无需爬取")
+                    return
 
                 # ========== 板块级补救重试：对首轮被跳过的板块再尝试一次 ==========
                 if self.failed_categories and not self.circuit_breaker_tripped:
@@ -1188,8 +1175,26 @@ class BaseCrawler:
                     self.db_manager.mark_source_completed(self.source_name)
                     self.log.info("[+] %s 所有板块爬取完成，已标记完成状态", self.source_name)
             else:
-                # 单板块爬取模式
-                self._crawl_pages(start_page, end_page, max_workers)
+                # 单板块爬取模式：同样支持断点续爬（使用独立状态键，避免与多板块的板块名冲突）
+                single_state_key = "__single__"
+                actual_start = start_page
+                if resume:
+                    all_states = self.db_manager.load_crawl_state(self.source_name) or {}
+                    state = all_states.get(single_state_key)
+                    if state:
+                        saved_page = int(state.get("page_num") or start_page)
+                        if saved_page > end_page:
+                            self.log.info(
+                                "[断点续爬] %s 已抓取至第 %s 页（本次结束页 %s），无需重复爬取",
+                                self.source_name, saved_page - 1, end_page
+                            )
+                            return
+                        actual_start = max(start_page, saved_page)
+                        self.log.info("[*] 检测到 %s 爬取断点，从第 %s 页继续", self.source_name, actual_start)
+                    else:
+                        self.log.info("[*] 未检测到 %s 的历史断点，从第 %s 页开始", self.source_name, actual_start)
+
+                self._crawl_pages(actual_start, end_page, max_workers, class_name=single_state_key)
 
         except KeyboardInterrupt:
             self.log.warning("\n[中断] 检测到用户手动停止运行 (Ctrl+C)")
@@ -1629,8 +1634,9 @@ class DomainRotationMixin:
 
         with self._domain_lock:
             self._update_base_domain(next_idx)
-            if failed_idx is not None:
-                self._domain_cooldown.pop(self.domains[failed_idx], None)
+            # 注意：这里不能清除失败域名的冷却记录。原实现刚在 1602 行记录
+            # cooldown[failed_domain]=now，随后又 pop 掉，等于冷却机制完全失效，
+            # 轮换会立刻再次选中刚失败的域名。
             self.log.warning("[!] %s 域名切换至: %s", self.source_name.upper(), self.base_domain)
 
     def _update_domains_from_redirect(self, content):
@@ -2401,7 +2407,6 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
         date_str = raw_item.get('date_str', '')
         size_val = ""
         res_format = ""
-        title = raw_item.get('title', '')
 
         if spa_data:
             magnet_link = spa_data.get("magnet", "")
@@ -2412,7 +2417,6 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
             res_format = spa_data.get("resolution", "")
             dec_title = self.decrypt_title(spa_data.get("title_enc", ""))
             if dec_title:
-                title = dec_title
                 raw_item['title'] = dec_title
 
         if not magnet_link:

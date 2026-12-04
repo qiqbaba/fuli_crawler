@@ -65,6 +65,7 @@ from fixes.db_utils import (  # noqa: E402
     print_warning,
     confirm_action,
     pause_for_user,
+    resolve_run_mode,
 )
 
 setup_fixes_module()
@@ -96,15 +97,17 @@ class PDFFileInfo:
         self.size = stat.st_size
         self.mtime = stat.st_mtime
         
-        # 安全计算相对路径（兼容 Windows 跨盘符）
+        # 统一按 PDF 根目录计算数据库相对写法（pdf/年份/文件名.pdf）。
+        # 之前优先相对 PROJECT_ROOT：当 PDF_BASE_DIR 在项目外（Windows 默认
+        # E:\hide\fuli_pdf）时，根目录文件会被拼成 pdf/<根目录名>/xxx.pdf，
+        # 与数据库实际写法不一致，导致死链误报和去重后引用被改成错误路径。
         try:
-            raw_rel = os.path.relpath(full_path, PROJECT_ROOT)
-        except (ValueError, Exception):
-            try:
-                raw_rel = os.path.relpath(full_path, base_dir)
-            except (ValueError, Exception):
-                raw_rel = os.path.basename(full_path)
-        self.rel_path = to_relative_path(raw_rel)
+            rel_to_base = os.path.relpath(full_path, base_dir).replace("\\", "/")
+        except (ValueError, OSError):
+            rel_to_base = os.path.basename(full_path)
+        self.rel_path = (
+            rel_to_base if rel_to_base.startswith("pdf/") else f"pdf/{rel_to_base}"
+        )
         
         # 解析文件名
         fn_date, fn_title = parse_filename(self.basename)
@@ -918,7 +921,7 @@ def main():
     if len(sys.argv) == 1:
         interactive_menu()
     else:
-        is_run = args.run or args.yes
+        is_run = resolve_run_mode(args)
         run_pdf_dedup(
             mode=args.mode,
             keep=args.keep,

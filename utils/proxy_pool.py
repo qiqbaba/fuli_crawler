@@ -225,7 +225,9 @@ class ProxyPool:
             self._save_cache()
             sys.exit(0)
         try:
-            signal.signal(signal.SIGINT, _handler)
+            # 仅接管 SIGTERM（CI 取消/kill）。SIGINT 必须保留默认的
+            # KeyboardInterrupt 语义，否则 Ctrl+C 会被直接 sys.exit(0) 吞掉，
+            # 导致 main.py 的「用户中断」清理逻辑失效且退出码为 0。
             signal.signal(signal.SIGTERM, _handler)
         except (OSError, ValueError):
             # Windows 不支持 SIGTERM，或主线程外调用 signal 会报错

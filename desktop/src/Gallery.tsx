@@ -120,7 +120,7 @@ function PdfPreview({ path }: { path: string }) {
       setEnded(true)
       return
     }
-    setPageCount(pageCount + 1)
+    setPageCount((current) => current + 1)
   }
 
   if (pageCount === 0) {
@@ -150,6 +150,8 @@ function PdfPreview({ path }: { path: string }) {
               return
             }
             // 404 表示已到文档末尾；其它渲染错误也停止继续请求，避免一路请求到上限。
+            // 同时移除加载失败的页图，避免预览区底部残留破图占位。
+            setPageCount((current) => Math.min(current, index))
             setEnded(true)
           }}
         />
@@ -193,10 +195,13 @@ function Card({
   const refsQuery = useQuery({
     queryKey: ['pdf-refs', String(item.id), item.pdf_path],
     queryFn: () => api.pdfRefs(item.id, item.pdf_path),
-    enabled: confirming,
+    enabled: confirming && !isOrphan,
     staleTime: 60_000,
   })
   const otherRefs = refsQuery.data?.other_refs ?? 0
+  // 引用检查返回前不能按 0 处理，否则会先显示「连带删除物理文件」的高危提示
+  const refsPending =
+    !isOrphan && confirming && refsQuery.data === undefined && !refsQuery.isError
 
   return (
     <article className="card">
@@ -261,14 +266,20 @@ function Card({
             确认删除&nbsp;{isOrphan ? '该磁盘孤儿文件' : `记录 #${item.id}`}？
             {isOrphan
               ? ' 将永久删除本地 PDF 文件。'
-              : otherRefs > 0
-                ? ` 本地 PDF 仍被其他 ${otherRefs} 条记录共享引用，确认后仅删除本条数据库记录，物理文件将安全保留。`
-                : item.has_pdf
-                  ? ' 将永久删除本条数据库记录及对应的本地 PDF 文件（无其他引用），此操作不可撤销！'
-                  : ' 将删除本条数据库记录（无关联本地 PDF），此操作不可撤销！'}
+              : refsPending
+                ? ' 正在核对本地 PDF 的共享引用…'
+                : otherRefs > 0
+                  ? ` 本地 PDF 仍被其他 ${otherRefs} 条记录共享引用，确认后仅删除本条数据库记录，物理文件将安全保留。`
+                  : item.has_pdf
+                    ? ' 将永久删除本条数据库记录及对应的本地 PDF 文件（无其他引用），此操作不可撤销！'
+                    : ' 将删除本条数据库记录（无关联本地 PDF），此操作不可撤销！'}
           </span>
           <div className="confirm-actions">
-            <button className="danger" disabled={deleting} onClick={() => onConfirmDelete(item)}>
+            <button
+              className="danger"
+              disabled={deleting || refsPending}
+              onClick={() => onConfirmDelete(item)}
+            >
               {deleting ? '删除中…' : '确认删除'}
             </button>
             <button disabled={deleting} onClick={onCancelDelete}>
@@ -321,24 +332,37 @@ function TableDeleteConfirm({
   onConfirm: (item: RecordItem) => void
   onCancel: () => void
 }) {
+  const isOrphan = String(item.id).startsWith('ORPHAN-')
   const refsQuery = useQuery({
     queryKey: ['pdf-refs', String(item.id), item.pdf_path],
     queryFn: () => api.pdfRefs(item.id, item.pdf_path),
+    enabled: !isOrphan,
     staleTime: 60_000,
   })
   const otherRefs = refsQuery.data?.other_refs ?? 0
-  const hint = otherRefs > 0
-    ? `本地 PDF 仍被其他 ${otherRefs} 条记录共享引用，确认后仅删除本条数据库记录，物理文件安全保留`
-    : item.has_pdf
-      ? '将永久删除本条记录及对应的本地 PDF 文件，此操作不可撤销'
-      : '将删除本条数据库记录，此操作不可撤销'
-  const label = otherRefs > 0 ? '仅删记录' : item.has_pdf ? '删记录+PDF' : '确认删除'
+  // 孤儿不存在数据库记录，无需等待引用核对
+  const refsPending =
+    !isOrphan && refsQuery.data === undefined && !refsQuery.isError
+  const hint = isOrphan
+    ? '将永久删除该磁盘孤儿文件，此操作不可撤销'
+    : refsPending
+      ? '正在核对本地 PDF 的共享引用…'
+      : otherRefs > 0
+        ? `本地 PDF 仍被其他 ${otherRefs} 条记录共享引用，确认后仅删除本条数据库记录，物理文件安全保留`
+        : item.has_pdf
+          ? '将永久删除本条记录及对应的本地 PDF 文件，此操作不可撤销'
+          : '将删除本条数据库记录，此操作不可撤销'
+  const label = isOrphan
+    ? '删除孤儿'
+    : refsPending
+      ? '核对引用…'
+      : otherRefs > 0 ? '仅删记录' : item.has_pdf ? '删记录+PDF' : '确认删除'
   return (
     <>
       <button
         className="mini danger"
         title={hint}
-        disabled={deleting}
+        disabled={deleting || refsPending}
         onClick={() => onConfirm(item)}
       >
         {deleting ? '删除中…' : label}
@@ -485,6 +509,7 @@ export default function Gallery() {
 
   const invalidateRecords = () => {
     queryClient.invalidateQueries({ queryKey: ['records'] })
+    queryClient.invalidateQueries({ queryKey: ['pdf-refs'] })
     queryClient.invalidateQueries({ queryKey: ['stats'] })
     queryClient.invalidateQueries({ queryKey: ['analytics'] })
     queryClient.invalidateQueries({ queryKey: ['filter-options'] })
@@ -545,6 +570,16 @@ export default function Gallery() {
   const goToPage = (target: number) => {
     const next = Math.min(Math.max(1, Math.round(target) || 1), totalPages)
     setPage(next)
+  }
+
+  // 空输入或非法页码时回退到当前页，避免清空输入框后失焦被误跳转到第 1 页
+  const commitJump = () => {
+    const parsed = Number(jump)
+    if (!jump.trim() || !Number.isFinite(parsed) || parsed < 1) {
+      setJump(String(page))
+      return
+    }
+    goToPage(parsed)
   }
 
   const askDelete = (id: RecordItem['id']) => setConfirmId(String(id))
@@ -672,6 +707,9 @@ export default function Gallery() {
           检索匹配 <strong>{formatNumber(total)}</strong> 条 · 第 {page} / {totalPages} 页
         </span>
         {recordsQuery.isFetching && <span className="loading">加载中…</span>}
+        {optionsQuery.isError && (
+          <span className="error">筛选选项加载失败：{String(optionsQuery.error)}</span>
+        )}
         {recordsQuery.isError && <span className="error">{String(recordsQuery.error)}</span>}
       </div>
 
@@ -700,10 +738,10 @@ export default function Gallery() {
           value={jump}
           onChange={(event) => setJump(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === 'Enter') goToPage(Number(jump))
+            if (event.key === 'Enter') commitJump()
             if (event.key === 'Escape') setJump(String(page))
           }}
-          onBlur={() => goToPage(Number(jump))}
+          onBlur={commitJump}
           title="输入页码后回车跳转"
         />
         <button disabled={page >= totalPages} onClick={() => setPage(page + 1)}>

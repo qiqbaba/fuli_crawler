@@ -112,6 +112,11 @@ def get_db_path(db_path: Optional[str] = None) -> str:
 def resolve_pdf_path(pdf_path: str, project_root: Optional[str] = None) -> str:
     """将可能为相对路径的 pdf_path 转换为绝对路径
 
+    数据库历史路径多为「pdf/YYYY/文件名.pdf」相对写法，而实际 PDF 根目录由
+    config.PDF_BASE_DIR 决定（Windows 下默认位于项目外的 E:\\hide\\fuli_pdf）。
+    因此按 PDF_BASE_DIR（含剥离 pdf/ 前缀）→ 项目根目录的顺序依次探测，
+    返回第一个真实存在的文件；全部不存在时才回退为项目根目录拼接结果。
+
     Args:
         pdf_path: 数据库中存储的 pdf_path
         project_root: 可选项目根目录，未提供时自动计算
@@ -121,10 +126,33 @@ def resolve_pdf_path(pdf_path: str, project_root: Optional[str] = None) -> str:
     """
     if not pdf_path:
         return ""
-    if os.path.isabs(pdf_path):
-        return pdf_path
+    raw = str(pdf_path)
+    if os.path.isabs(raw):
+        return raw
     root = project_root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(root, pdf_path)
+    fallback = os.path.join(root, raw)
+
+    try:
+        from config import PDF_BASE_DIR
+    except Exception:
+        PDF_BASE_DIR = ""
+
+    clean_rel = raw.replace("\\", "/").lstrip("/")
+    stripped = clean_rel[4:] if clean_rel.startswith("pdf/") else None
+    candidates: List[str] = []
+    if PDF_BASE_DIR:
+        if stripped:
+            candidates.append(os.path.join(PDF_BASE_DIR, stripped))
+        candidates.append(os.path.join(PDF_BASE_DIR, clean_rel))
+    candidates.append(fallback)
+    candidates.append(os.path.join(root, "pdf", clean_rel))
+    if stripped:
+        candidates.append(os.path.join(root, "pdf", stripped))
+
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return os.path.abspath(candidate)
+    return fallback
 
 
 # ===================================================================
@@ -567,3 +595,25 @@ def pause_for_user(msg: str = "按回车键继续...") -> None:
         input(f"\n{msg}")
     except (KeyboardInterrupt, EOFError):
         print()
+
+
+def resolve_run_mode(args, allow_yes: bool = True) -> bool:
+    """统一解析「正式执行」开关，--dry-run 永远拥有最高优先级。
+
+    Args:
+        args: argparse / SimpleNamespace 参数对象
+        allow_yes: 是否把 --yes 也视为正式执行（部分子命令仅用 -y 跳过确认）
+
+    Returns:
+        True 表示允许写库/删文件；False 表示预览
+
+    历史实现各脚本写法不一致：有的用 args.run，有的用 args.run or args.yes，
+    且都未检查 --dry-run。用户同时传入 --run 与 --dry-run 时仍会真实写库，
+    与「--dry-run 显式指定预览模式」的语义冲突。
+    """
+    if getattr(args, "dry_run", False):
+        return False
+    run = bool(getattr(args, "run", False))
+    if allow_yes:
+        run = run or bool(getattr(args, "yes", False))
+    return run

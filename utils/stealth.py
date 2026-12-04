@@ -101,7 +101,8 @@ def get_browser_launch_args(
         args.extend([
             "--disable-dev-shm-usage",
             "--disable-gpu",
-            "--disable-features=UserAgentClientHint",
+            # 多个 --disable-features 会互相覆盖（只有最后一个生效），必须合并成一个参数
+            "--disable-features=UserAgentClientHint,TranslateUI",
             "--disable-background-networking",
             "--disable-background-timer-throttling",
             "--disable-backgrounding-occluded-windows",
@@ -109,7 +110,6 @@ def get_browser_launch_args(
             "--disable-component-extensions-with-background-pages",
             "--disable-component-update",
             "--disable-extensions",
-            "--disable-features=TranslateUI",
             "--disable-ipc-flooding-protection",
             "--disable-renderer-backgrounding",
             "--enable-features=NetworkService,NetworkServiceInProcess",

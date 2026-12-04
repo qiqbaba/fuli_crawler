@@ -27,14 +27,17 @@ def _system_health(params: Dict[str, Any]) -> None:
     from config import PDF_BASE_DIR, get_db_path, use_r2, use_supabase
 
     db_path = get_db_path()
+    detail = bool(params.get("detail", True))
     print("[系统自检] 开始检查本地工作台运行环境")
-    print(f"数据库路径: {db_path}")
+    if detail:
+        print(f"数据库路径: {db_path}")
     print(f"数据库存在: {os.path.exists(db_path)}")
     if os.path.exists(db_path):
         with sqlite3.connect(db_path) as conn:
             count = conn.execute("SELECT COUNT(*) FROM resources").fetchone()[0]
         print(f"资源记录数: {count:,}")
-    print(f"PDF 根目录: {PDF_BASE_DIR}")
+    if detail:
+        print(f"PDF 根目录: {PDF_BASE_DIR}")
     print(f"PDF 目录存在: {os.path.isdir(PDF_BASE_DIR)}")
     if os.path.isdir(PDF_BASE_DIR):
         try:
@@ -67,7 +70,10 @@ def _db_backup(params: Dict[str, Any]) -> None:
     from config import get_db_path
     from fixes.db_utils import backup_db
 
-    tag = str(params.get("tag") or "web").replace(" ", "_")
+    raw_tag = str(params.get("tag") or "web").strip()
+    # 标签会拼进备份文件名，必须剔除非文件名字符，避免路径穿越或非法路径
+    tag = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in raw_tag)[:40]
+    tag = tag or "web"
     print(f"[备份] 开始备份数据库，标签: {tag}")
     path = backup_db(get_db_path(), prefix_tag=tag)
     print(f"[备份] 完成: {path}")

@@ -274,6 +274,9 @@ def run_sync_keys(args=None):
 
     def _write_batch_chunk(chunk):
         pending = list(chunk)
+        # 跨重试累计真正写入成功的键：原实现重试成功后直接 return pending，
+        # 只把「最后一轮待重试的少量键」当作成功数，导致进度/汇总严重偏小。
+        succeeded = []
         max_retries = 5
         for attempt in range(max_retries):
             if not pending:
@@ -295,22 +298,32 @@ def run_sync_keys(args=None):
                 resp = service.client.batch_write_item(RequestItems=request_items)
                 unprocessed = resp.get("UnprocessedItems", {}).get(service.table_name, [])
                 if not unprocessed:
-                    return pending
-                pending = [
+                    succeeded.extend(pending)
+                    return succeeded
+
+                unprocessed_pairs = [
                     (
                         item.get("PutRequest", {}).get("Item", {}).get("url", {}).get("S", ""),
                         item.get("PutRequest", {}).get("Item", {}).get("resource_link", {}).get("S", ""),
                     )
                     for item in unprocessed
                 ]
-                pending = [(k, r) for k, r in pending if k]
+                unprocessed_pairs = [(k, r) for k, r in unprocessed_pairs if k]
+                if not unprocessed_pairs:
+                    # UnprocessedItems 结构异常时保守处理：整批留待下一次重试
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+
+                unprocessed_keys = {k for k, _ in unprocessed_pairs}
+                succeeded.extend([(k, r) for k, r in pending if k not in unprocessed_keys])
+                pending = unprocessed_pairs
                 time.sleep(0.5 * (attempt + 1))
             except Exception as e:
                 if attempt == max_retries - 1:
                     logger.warning("写入 DynamoDB 批次异常: %s", e)
                 time.sleep(1.0)
-        pending_keys = {k for k, _ in pending}
-        return [(k, r) for k, r in chunk if k not in pending_keys]
+        # 重试耗尽后仍未确认的键视为失败，不再计入成功数
+        return succeeded
 
     chunks = [items_to_put[i:i + batch_size] for i in range(0, len(items_to_put), batch_size)]
     total_batches = len(chunks)

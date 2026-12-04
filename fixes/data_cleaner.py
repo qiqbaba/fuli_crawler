@@ -46,6 +46,7 @@ import json
 import os
 import random
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -72,6 +73,7 @@ from fixes.db_utils import (  # noqa: E402
     print_error,
     confirm_action,
     pause_for_user,
+    resolve_run_mode,
 )
 
 setup_fixes_module()
@@ -193,7 +195,7 @@ def sync_dynamodb_links(changes: List[Tuple[int, str, str, str]]) -> None:
 def run_clean_noise(args) -> None:
     """清洗 resource_link 中的广告与标签行"""
     db_path = get_db_path(getattr(args, "db", None))
-    is_run = getattr(args, "run", False) or getattr(args, "yes", False)
+    is_run = resolve_run_mode(args)
 
     print_banner("清理 resource_link 残留标签行与推广噪音")
     print(f"[*] 运行模式: {'【正式执行模式 (RUN)】' if is_run else '【预览模式 (DRY RUN)】'}")
@@ -270,7 +272,7 @@ def run_replace_domain(args) -> None:
     db_path = get_db_path(getattr(args, "db", None))
     old_val = getattr(args, "old", None) or "dyh.393659.xyz"
     new_val = getattr(args, "new", None) or "dtn.628563.xyz"
-    is_run = getattr(args, "run", False) or getattr(args, "yes", False)
+    is_run = resolve_run_mode(args)
 
     print_banner("批量替换 URL 域名 / 镜像前缀")
     print(f"[*] 运行模式: {'【正式执行模式 (RUN)】' if is_run else '【预览模式 (DRY RUN)】'}")
@@ -307,14 +309,27 @@ def run_replace_domain(args) -> None:
     backup_db(db_path, prefix_tag="replace_domain")
 
     updated_count = 0
+    conflict_count = 0
     for row_id, old_url in rows:
         new_url = old_url.replace(old_val, new_val)
-        cursor.execute("UPDATE resources SET url = ? WHERE id = ?", (new_url, row_id))
-        updated_count += 1
+        if new_url == old_url:
+            continue
+        try:
+            cursor.execute("UPDATE resources SET url = ? WHERE id = ?", (new_url, row_id))
+            updated_count += 1
+        except sqlite3.IntegrityError:
+            # resources.url 有唯一索引：替换后的地址可能已存在于其它记录
+            # （例如上次替换中断、或同一资源被不同域名重复抓取）。
+            # 原实现未捕获该异常，一条冲突就会中断整个批次并回滚全部更新。
+            conflict_count += 1
+            if conflict_count <= 5:
+                print_warning(f"跳过冲突记录 ID={row_id}: 目标 URL 已存在 -> {new_url[:80]}")
 
     conn.commit()
     conn.close()
     print_success(f"成功更新 {updated_count} 条记录！")
+    if conflict_count:
+        print_warning(f"另有 {conflict_count} 条记录因目标 URL 已存在而跳过，建议先执行重复记录清理后再重试。")
 
 
 # ===================================================================
@@ -346,7 +361,9 @@ def upgrade_single_database(db_path: str, is_run: bool = True) -> bool:
             "url", "pdf_path", "source"
         ]
 
-        need_migration = (current_columns != target_columns)
+        # 仅当字段集合不一致（缺列/多列）时才需要重建表。
+        # 原实现直接比较列表，只要列顺序不同就会对数十万行的大库做一次全表重建拷贝。
+        need_migration = (set(current_columns) != set(target_columns))
 
         if need_migration:
             if not is_run:
@@ -358,6 +375,8 @@ def upgrade_single_database(db_path: str, is_run: bool = True) -> bool:
             backup_db(db_path, prefix_tag="schema_migration")
 
             cursor.execute("BEGIN TRANSACTION")
+            # 上次迁移中断可能残留 resources_new，先清理，否则 CREATE TABLE 会直接失败
+            cursor.execute("DROP TABLE IF EXISTS resources_new")
             cursor.execute("""
                 CREATE TABLE resources_new (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -445,7 +464,7 @@ def upgrade_single_database(db_path: str, is_run: bool = True) -> bool:
 def run_upgrade_db(args) -> None:
     """升级数据库结构与元数据"""
     target_db = getattr(args, "db", None)
-    is_run = getattr(args, "run", False) or getattr(args, "yes", False)
+    is_run = resolve_run_mode(args)
     paths = [target_db] if target_db else DB_PATHS
     updated_any = False
     for path in paths:
@@ -488,7 +507,9 @@ def _load_empty_hashes(db_path: str, limit: int = 0) -> List[str]:
     cur = conn.cursor()
     cur.execute(
         "SELECT resource_link FROM resources "
-        "WHERE (size IS NULL OR TRIM(size) = '') AND resource_link LIKE 'magnet:%'"
+        # 历史数据里 size 可能是字符串 'None'（早期把 None 直接 str 落库），一并纳入待补全
+        "WHERE (size IS NULL OR TRIM(size) = '' OR LOWER(TRIM(size)) = 'none') "
+        "AND resource_link LIKE 'magnet:%'"
     )
     rows = [r[0] for r in cur.fetchall()]
     conn.close()
@@ -611,7 +632,8 @@ def _darklyn_apply_to_db(db_path: str) -> int:
     cur = conn.cursor()
     cur.execute(
         "SELECT id, resource_link FROM resources "
-        "WHERE (size IS NULL OR TRIM(size) = '') AND resource_link LIKE 'magnet:%'"
+        "WHERE (size IS NULL OR TRIM(size) = '' OR LOWER(TRIM(size)) = 'none') "
+        "AND resource_link LIKE 'magnet:%'"
     )
     rows = cur.fetchall()
     updates = []
@@ -673,6 +695,12 @@ def _darklyn_run_watchdog(db_path: str, concurrency: int = 3, interval: int = 60
 
     _darklyn_log(f"看门狗就绪: {len(failed)} 条待重试, 每 {interval} 秒探测一次", prefix="watchdog")
 
+    # 没有任何失败/未命中条目时，原实现仍会进入 while True 空转并永远睡眠，
+    # 任务永远不会结束（Web 端只能手动取消）。此处直接结束。
+    if not failed:
+        _darklyn_log("没有需要重试的磁力条目，看门狗直接退出", prefix="watchdog")
+        return
+
     while True:
         try:
             if _darklyn_is_recovered(failed):
@@ -699,7 +727,10 @@ def run_fetch_sizes(args) -> None:
     limit = getattr(args, "limit", 0)
     concurrency = getattr(args, "concurrency", 3)
     retry = getattr(args, "retry", False)
-    apply_db = getattr(args, "apply", False) or getattr(args, "run", False) or getattr(args, "yes", False)
+    # --apply 也是写库开关，同样必须让 --dry-run 优先
+    apply_db = resolve_run_mode(args) or (
+        not getattr(args, "dry_run", False) and getattr(args, "apply", False)
+    )
     interval = getattr(args, "interval", 600)
 
     if watch:
@@ -720,7 +751,7 @@ def run_fetch_empty_links(args) -> None:
     """使用 Playwright 访问页面重新抓取并回填空的 resource_link"""
     db_path = get_db_path(getattr(args, "db", None))
     domain_filter = getattr(args, "site", "") or "seju.life"
-    is_run = getattr(args, "run", False) or getattr(args, "yes", False)
+    is_run = resolve_run_mode(args)
     limit = getattr(args, "limit", 0)
 
     print_banner("Playwright 重新抓取回填空 resource_link")

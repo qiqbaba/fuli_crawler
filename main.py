@@ -285,7 +285,6 @@ def main():
     # 动态匹配爬虫
     crawler = None
     default_end = 1
-    default_workers = 8
 
     if args.crawler in CRAWLER_REGISTRY:
         crawler_cls = CRAWLER_REGISTRY[args.crawler]

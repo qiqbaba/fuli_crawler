@@ -201,6 +201,28 @@ def _human(size: float) -> str:
     return f"{size:.2f} TB"
 
 
+def _rpc_size_text(payload: Any) -> str:
+    """从 get_table_size RPC 的多种返回形态中提取可读大小。"""
+    if payload is None or payload == "":
+        return ""
+    if isinstance(payload, dict):
+        items = [payload]
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        return str(payload).strip()
+    if not items:
+        return ""
+    first = items[0]
+    if isinstance(first, dict):
+        for key in ("size", "table_size", "total_size", "pg_total_relation_size"):
+            value = first.get(key)
+            if value not in (None, ""):
+                return str(value)
+        return str(first)
+    return str(first)
+
+
 def _supabase_usage() -> Dict[str, Any]:
     url = (config.SUPABASE_URL or "").strip()
     key = (config.SUPABASE_KEY or "").strip()
@@ -223,8 +245,11 @@ def _supabase_usage() -> Dict[str, Any]:
 
         counter: Counter = Counter()
         page_size = 1000
+        # 分页必须带稳定排序，否则 PostgREST 可能跨页重复/漏行
         for offset in range(0, 20_000, page_size):
-            batch = table.select("source").range(offset, offset + page_size - 1).execute().data or []
+            batch = table.select("source").order("id").range(
+                offset, offset + page_size - 1
+            ).execute().data or []
             for row in batch:
                 if row.get("source"):
                     counter[str(row["source"])] += 1
@@ -240,7 +265,7 @@ def _supabase_usage() -> Dict[str, Any]:
                 timeout=8,
             )
             if response.status_code == 200:
-                size_text = _safe(response.json())
+                size_text = _safe(_rpc_size_text(response.json()))
         except Exception:
             pass
 
@@ -249,7 +274,9 @@ def _supabase_usage() -> Dict[str, Any]:
             "record_count": record_count,
             "pdf_count": pdf_count,
             "size_bytes": size_bytes,
-            "size_human": _human(size_bytes),
+            # RPC 能拿到真实表大小时优先展示，避免前端把「记录数×600」的
+            # 估算值当成真实占用（如 122 MB 被显示成 373 KB）。
+            "size_human": size_text or _human(size_bytes),
             "size_rpc": size_text,
             "size_estimated": not bool(size_text),
             "sources": [{"source": name, "count": count} for name, count in counter.most_common()],
@@ -421,8 +448,9 @@ def cleanup_preview(prefix: str = "pdf/", local_dir: str = "") -> Dict[str, Any]
         for page in paginator.paginate(Bucket=config.R2_BUCKET_NAME, Prefix=result["prefix"]):
             for obj in page.get("Contents", []):
                 key = str(obj.get("Key", ""))
-                if key.lower().endswith(".pdf"):
-                    candidates.append({"key": key, "size": int(obj.get("Size", 0))})
+                # 与 CLI 的 list_all_objects + run_delete_flow 保持一致：
+                # 正式清理会处理前缀下所有对象，预览不能再按 .pdf 过滤。
+                candidates.append({"key": key, "size": int(obj.get("Size", 0))})
 
         have, absent = classify_delete_candidates(
             candidates, out_dir, [config.PDF_BASE_DIR],

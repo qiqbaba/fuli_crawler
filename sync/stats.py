@@ -86,10 +86,10 @@ def query_supabase():
     clean_url = f"{parsed.scheme}://{parsed.netloc}"
     client = create_client(clean_url, key)
 
-    # 1. 获取总记录数
+    # 1. 获取总记录数（只取 1 行，避免为了 count 把整表数据拉回本地）
     logger.info("[*] 正在查询 Supabase 记录数...")
     try:
-        resp = client.table("resources").select("*", count="exact").execute()
+        resp = client.table("resources").select("id", count="exact").limit(1).execute()
         total_count = resp.count
         logger.info("[+] 总记录数: %s", f"{total_count:,}")
     except Exception as e:
@@ -108,7 +108,15 @@ def query_supabase():
         offset = 0
 
         while True:
-            resp = client.table("resources").select("source").not_.is_("source", "null").range(offset, offset + page_size - 1).execute()
+            # 必须带稳定排序，否则相同 source 值跨页时可能重复/漏行
+            resp = (
+                client.table("resources")
+                .select("source")
+                .not_.is_("source", "null")
+                .order("id")
+                .range(offset, offset + page_size - 1)
+                .execute()
+            )
             batch = resp.data
             if not batch:
                 break
@@ -154,42 +162,47 @@ def query_supabase():
         if rpc_result:
             logger.info("[+] 表大小 (RPC): %s", rpc_result)
             logger.info("    💡 免费额度: 500 MB 数据库存储 (Supabase Free Tier)")
-            return
-
-        # 方式 B: RPC 也不可用，用记录数和平均行大小估算
-        logger.info("[*] RPC 函数不存在，尝试基于记录数估算表大小...")
-        logger.info("")
-        logger.info("  ⚠️  无法直接获取表大小，请在 Supabase SQL Editor 中执行以下语句创建函数：")
-        logger.info("     ```sql")
-        logger.info("     CREATE OR REPLACE FUNCTION get_table_size()")
-        logger.info("     RETURNS TABLE(size TEXT) LANGUAGE plpgsql AS $$")
-        logger.info("     BEGIN")
-        logger.info("         RETURN QUERY SELECT pg_size_pretty(pg_total_relation_size('resources'));")
-        logger.info("     END;")
-        logger.info("     $$;")
-        logger.info("     ```")
-        logger.info("")
-        # 使用记录数做粗略估算
-        logger.info("  📊 基于总记录数的粗略估算:")
-        try:
-            resp2 = client.table("resources").select("*", count="exact").execute()
-            rec_count = resp2.count
-            # PostgreSQL 每行平均约 500-800 字节（含索引），这里保守估计 600 字节
-            est_size = rec_count * 600
-            logger.info("     记录数: %s", f"{rec_count:,}")
-            logger.info("     估算表大小: ~%s (%s 字节)", format_size(est_size), f"{est_size:,}")
-            logger.info("     ⚠️  此为粗略估算，仅供参考（不含索引和 TOAST 数据）")
-        except Exception:
-            pass
-        return
+        else:
+            # 方式 B: RPC 也不可用，用记录数和平均行大小估算
+            logger.info("[*] RPC 函数不存在，尝试基于记录数估算表大小...")
+            logger.info("")
+            logger.info("  ⚠️  无法直接获取表大小，请在 Supabase SQL Editor 中执行以下语句创建函数：")
+            logger.info("     ```sql")
+            logger.info("     CREATE OR REPLACE FUNCTION get_table_size()")
+            logger.info("     RETURNS TABLE(size TEXT) LANGUAGE plpgsql AS $$")
+            logger.info("     BEGIN")
+            logger.info("         RETURN QUERY SELECT pg_size_pretty(pg_total_relation_size('resources'));")
+            logger.info("     END;")
+            logger.info("     $$;")
+            logger.info("     ```")
+            logger.info("")
+            # 使用记录数做粗略估算（limit(1) 只为拿 count，不拉回整表数据）
+            logger.info("  📊 基于总记录数的粗略估算:")
+            try:
+                resp2 = client.table("resources").select("id", count="exact").limit(1).execute()
+                rec_count = resp2.count
+                # PostgreSQL 每行平均约 500-800 字节（含索引），这里保守估计 600 字节
+                est_size = rec_count * 600
+                logger.info("     记录数: %s", f"{rec_count:,}")
+                logger.info("     估算表大小: ~%s (%s 字节)", format_size(est_size), f"{est_size:,}")
+                logger.info("     ⚠️  此为粗略估算，仅供参考（不含索引和 TOAST 数据）")
+            except Exception:
+                pass
 
     except Exception as e:
         logger.error("[-] 查询表大小失败: %s", e)
 
     # 4. 查询 PDF 文件数（有 pdf_path 的记录）
+    # 注意：不能在上面的表大小分支里 return，否则此处永远不会执行。
     logger.info("[*] 正在查询 PDF 文件数...")
     try:
-        resp = client.table("resources").select("pdf_path", count="exact").neq("pdf_path", "").execute()
+        resp = (
+            client.table("resources")
+            .select("id", count="exact")
+            .neq("pdf_path", "")
+            .limit(1)
+            .execute()
+        )
         pdf_count = resp.count
         logger.info("[+] 有 PDF 路径的记录: %s", f"{pdf_count:,}")
     except Exception as e:
@@ -320,8 +333,19 @@ def query_dynamodb():
         if item_count == 0:
             logger.info("[*] 近似计数为 0，正在执行精确计数...")
             try:
-                scan_resp = client.scan(TableName=table_name, Select="COUNT")
-                exact_count = scan_resp.get("Count", 0)
+                # Scan 默认单次最多返回 1MB，必须用 LastEvaluatedKey 翻页累加，
+                # 否则大表只会统计到第一页而给出错误的「精确」记录数。
+                exact_count = 0
+                last_key = None
+                while True:
+                    scan_kwargs = {"TableName": table_name, "Select": "COUNT"}
+                    if last_key:
+                        scan_kwargs["ExclusiveStartKey"] = last_key
+                    scan_resp = client.scan(**scan_kwargs)
+                    exact_count += int(scan_resp.get("Count", 0))
+                    last_key = scan_resp.get("LastEvaluatedKey")
+                    if not last_key:
+                        break
                 logger.info("[+] 精确记录数: %s", f"{exact_count:,}")
             except Exception as e:
                 logger.error("[-] 精确计数失败: %s", e)

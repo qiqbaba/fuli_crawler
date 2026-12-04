@@ -26,8 +26,19 @@ from .registry import TOOLS, normalize_params
 MAX_CONCURRENT = 2
 MAX_LOG_LINES = 4000
 MAX_JOBS = 100
-SSE_TIMEOUT_SECONDS = 1800
+# 单个 SSE 连接的最长存活时间。R2 全量下载等任务可能持续数小时，
+# 过低会在任务仍在运行时切断日志流，导致控制台看起来“卡住”。
+SSE_TIMEOUT_SECONDS = 6 * 3600
 TERMINAL_STATUSES = {"succeeded", "failed", "cancelled"}
+
+# 只有可能改动本地 resources / PDF 文件的任务才需要丢弃扫描缓存。
+# 否则一次通道压测或云端只读统计都会让下一次画廊筛选重新遍历 20 万级 PDF。
+_LOCAL_MUTATING_TOOLS = {
+    "pdf-dedup", "fix-paths", "redownload-small", "rebuild-pdfs",
+    "orphan-pdfs", "associate-pdfs", "clean-missing", "clean-noise",
+    "replace-domain", "upgrade-db", "fetch-sizes", "fetch-empty-links",
+    "record-duplicates", "fanhao", "supabase-sync", "r2-download",
+}
 
 
 @dataclass
@@ -169,11 +180,12 @@ def _execute(job: Job) -> None:
 
     with job.lock:
         job.proc = proc
-        if job.status != "cancelling":
+        cancelled_before_start = job.status == "cancelling"
+        if not cancelled_before_start:
             job.status = "running"
         job.started_at = time.time()
 
-    if job.status == "cancelling":
+    if cancelled_before_start:
         try:
             proc.terminate()
         except OSError:
@@ -186,7 +198,8 @@ def _execute(job: Job) -> None:
             job.append(line.rstrip("\r\n"))
         code = proc.wait()
     except Exception as exc:
-        job.error = str(exc)
+        with job.lock:
+            job.error = str(exc)
         job.append(f"[任务异常] {exc}")
         if proc.poll() is None:
             try:
@@ -204,13 +217,14 @@ def _execute(job: Job) -> None:
             job.proc = None
         label = "已取消" if cancelled else ("完成" if code == 0 else "失败")
         job.append(f"[任务结束] {label}，退出码 {code}")
-        # 维护任务可能增删了 PDF / 数据库记录，丢弃本进程的文件扫描缓存
-        try:
-            from . import db
+        # 仅本地维护类任务可能增删了 PDF / 数据库记录，丢弃文件扫描缓存
+        if job.tool_id in _LOCAL_MUTATING_TOOLS:
+            try:
+                from . import db
 
-            db.invalidate_scans()
-        except Exception:
-            pass
+                db.invalidate_scans()
+            except Exception:
+                pass
 
 
 def cancel_job(job_id: str) -> Optional[Job]:

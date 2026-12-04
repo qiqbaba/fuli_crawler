@@ -31,6 +31,8 @@ def clean_title_suffix(title_part):
     """
     剥离标题中可能含有的数字后缀，如 _1, _2 等
     """
+    if not title_part:
+        return ""
     match = re.search(r"_(?P<num>\d+)$", title_part)
     if match:
         suffix = match.group(0)
@@ -38,10 +40,47 @@ def clean_title_suffix(title_part):
     return title_part
 
 def to_relative_path(pdf_path):
-    """将绝对路径转换为相对路径格式：pdf/year/filename.pdf"""
+    """将 PDF 路径统一成数据库使用的相对写法：pdf/{相对 PDF 根目录的路径}
+
+    兼容三类输入：
+      1. 已带 pdf/ 前缀的相对路径（原样返回，只统一斜杠）
+      2. 不带前缀的相对路径（补上 pdf/，保持 年份/文件名 层级）
+      3. 绝对路径（按 config.PDF_BASE_DIR 换算真实层级；跨盘符等无法换算时
+         才退回「末两级目录」的旧启发式）
+
+    旧实现无条件取末两级目录，会把 PDF 根目录下的文件（如
+    E:/hide/fuli_pdf/x.pdf）错误转换成 pdf/fuli_pdf/x.pdf，导致后续
+    resolve_pdf_path 找不到文件、重建任务误判缺失重复下载。
+    """
     if not pdf_path:
         return ""
-    p = pdf_path.replace('\\', '/')
+    raw = str(pdf_path).strip()
+    p = raw.replace('\\', '/')
+
+    if not os.path.isabs(raw):
+        parts = [x for x in p.split('/') if x]
+        if not parts:
+            return ""
+        if parts[0].lower() == 'pdf' and '..' not in parts:
+            return '/'.join(parts)
+        if '..' in parts:
+            # 含 .. 的相对路径（如 ../hide/fuli_pdf/x.pdf）无法可靠判断层级，
+            # 退回末两级目录的启发式，避免拼出 pdf/../ 这类非法路径
+            return f"pdf/{parts[-2]}/{parts[-1]}" if len(parts) >= 2 else parts[-1]
+        if len(parts) >= 2:
+            return f"pdf/{'/'.join(parts)}"
+        return parts[0]
+
+    # 绝对路径：优先按 PDF 根目录计算，保留真实的年份/子目录层级
+    try:
+        from config import PDF_BASE_DIR
+        base = os.path.abspath(PDF_BASE_DIR)
+        rel = os.path.relpath(os.path.abspath(raw), base).replace('\\', '/')
+        if not rel.startswith('../'):
+            return f"pdf/{rel}" if rel != '.' else ""
+    except Exception:
+        pass
+
     parts = [x for x in p.split('/') if x]
     if len(parts) >= 2:
         return f"pdf/{parts[-2]}/{parts[-1]}"

@@ -211,13 +211,15 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
             decoded_json = decoded_bytes.decode('utf-8')
             data = json.loads(decoded_json)
 
-            title = data.get('name', '无标题').strip()
+            # JSON 中的字段可能是 null / 数字，直接 .strip() 会抛 AttributeError
+            # 并被外层 except 吞掉，导致整条记录被静默丢弃，这里统一转成字符串。
+            title = str(data.get('name') or '无标题').strip()
             pub_time = "Unknown_Date" # 原始数据未直接暴露发布时间，留空
             
             # 该网站的 "tm" 字段就是其解密出来的磁力链接
-            resource_link = data.get('tm', '').strip()
-            size = data.get('ts', '').strip()
-            res_format = data.get('tr', '').strip()
+            resource_link = str(data.get('tm') or '').strip()
+            size = str(data.get('ts') or '').strip()
+            res_format = str(data.get('tr') or '').strip()
             category = self.category_map.get(self.current_class, '自拍')
 
             self.log.info("[%s] 解析详情页成功: %s | 大小: %s | 链接: %s...", idx, title, size, resource_link[:50])

@@ -127,6 +127,7 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
   const selected = tools.find((tool) => tool.id === selectedId) ?? tools[0] ?? null
   const [values, setValues] = useState<ParamValues>({})
   const [jobId, setJobId] = useState<string | null>(null)
+  const [streamNonce, setStreamNonce] = useState(0)
   const [logs, setLogs] = useState<string[]>([])
   const [status, setStatus] = useState<JobState | null>(null)
   const [error, setError] = useState('')
@@ -142,7 +143,11 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
   const recentJobs = (jobsQuery.data?.jobs ?? []).slice(0, 12)
 
   const queryClient = useQueryClient()
-  const statsQuery = useQuery({ queryKey: ['stats'], queryFn: api.stats })
+  const statsQuery = useQuery({
+    queryKey: ['stats'],
+    queryFn: api.stats,
+    refetchInterval: 60_000,
+  })
   const cacheQuery = useQuery({
     queryKey: ['cache-overview'],
     queryFn: api.cacheOverview,
@@ -156,6 +161,8 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
     queryClient.invalidateQueries({ queryKey: ['stats'] })
     queryClient.invalidateQueries({ queryKey: ['analytics'] })
     queryClient.invalidateQueries({ queryKey: ['records'] })
+    queryClient.invalidateQueries({ queryKey: ['filter-options'] })
+    queryClient.invalidateQueries({ queryKey: ['pdf-refs'] })
   }, [status?.status, queryClient])
 
   const currentToolId = selected?.id ?? ''
@@ -166,6 +173,7 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
 
   useEffect(() => {
     if (!jobId) return
+    let disposed = false
     const source = new EventSource(jobStreamUrl(jobId))
     source.onmessage = (event) => {
       try {
@@ -192,16 +200,44 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
     }
     source.addEventListener('status', readState)
     source.addEventListener('done', (event) => {
+      try {
+        const payload = JSON.parse((event as MessageEvent).data) as {
+          status?: string
+          reason?: string
+        }
+        // 只有超时 / 任务被淘汰时 done 帧才只带 reason，不能静默关闭连接，
+        // 否则控制台会一直停留在「运行中」看起来像卡死
+        if (!payload.status && payload.reason) {
+          setError(
+            payload.reason === 'timeout'
+              ? '日志流超时已断开，任务可能仍在运行；可从「最近任务」重新打开该任务'
+              : '任务不存在或日志流已结束；可从「最近任务」重新打开',
+          )
+        }
+      } catch {
+        // 忽略格式异常的 done 帧
+      }
       readState(event)
       source.close()
     })
     source.onerror = () => {
-      setError('日志连接中断，已切换到任务列表轮询')
       source.close()
+      if (disposed) return
+      setError('日志连接中断，已读取任务最新快照；可从「最近任务」重新打开该任务')
       void jobsQuery.refetch()
+      void api.job(jobId).then((snapshot) => {
+        if (disposed) return
+        setStatus(snapshot)
+        if (snapshot.logs) setLogs(snapshot.logs)
+      }).catch(() => {
+        // 任务已被淘汰时保留当前控制台内容
+      })
     }
-    return () => source.close()
-  }, [jobId])
+    return () => {
+      disposed = true
+      source.close()
+    }
+  }, [jobId, streamNonce])
 
   useEffect(() => {
     const element = logRef.current
@@ -247,7 +283,8 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
       const payload: Record<string, unknown> = { ...values }
       const job = await api.createJob(selected.id, payload)
       if (seq !== requestSeq.current) return
-      setLogs(job.logs ?? [])
+      // 日志统一由 SSE 从头回放，避免 POST 响应里已有的少量日志被重复追加
+      setLogs([])
       setStatus(job)
       setJobId(job.id)
     } catch (cause) {
@@ -272,6 +309,8 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
     setStatus(null)
     setError('')
     setJobId(id)
+    // 重复点击当前任务时 jobId 不变，借助 nonce 强制重建 SSE 连接并回放日志
+    setStreamNonce((value) => value + 1)
   }
 
   return (

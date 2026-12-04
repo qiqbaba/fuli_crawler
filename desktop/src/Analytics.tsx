@@ -30,8 +30,8 @@ interface Palette {
 
 function paletteFor(theme: Theme): Palette {
   return theme === 'dark'
-    ? { text: '#94a3b8', grid: 'rgba(148,163,184,0.12)', primary: '#38bdf8', secondary: '#818cf8', muted: '#334155' }
-    : { text: '#64748b', grid: 'rgba(15,23,42,0.08)', primary: '#0284c7', secondary: '#6366f1', muted: '#cbd5e1' }
+    ? { text: '#8d96a5', grid: 'rgba(255,255,255,0.07)', primary: '#5aa8ff', secondary: '#a78bfa', muted: '#2c313a' }
+    : { text: '#8a93a3', grid: 'rgba(16,24,40,0.07)', primary: '#0a84ff', secondary: '#7c68ff', muted: '#dbe2ec' }
 }
 
 function Chart({ option, height = 280 }: { option: EChartsOption; height?: number }) {
@@ -142,8 +142,8 @@ export default function Analytics({ theme }: { theme: Theme }) {
             x2: 0,
             y2: 1,
             colorStops: [
-              { offset: 0, color: theme === 'dark' ? 'rgba(56,189,248,0.4)' : 'rgba(2,132,199,0.28)' },
-              { offset: 1, color: 'rgba(56,189,248,0)' },
+              { offset: 0, color: theme === 'dark' ? 'rgba(90,168,255,0.35)' : 'rgba(10,132,255,0.22)' },
+              { offset: 1, color: 'rgba(10,132,255,0)' },
             ],
           },
         },

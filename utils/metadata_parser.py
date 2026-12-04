@@ -176,6 +176,9 @@ def parse_pikpak_link(resource_link):
 
 def sanitize_filename(filename):
     """清理文件名中的非法字符，移除表情符号及特殊变体字符防止编码问题"""
+    if filename is None:
+        return ""
+    filename = str(filename)
     # 替换 Windows 文件名非法字符
     filename = re.sub(r'[\\/:*?"<>|]', '_', filename)
     # 移除非 BMP 字符（如 Emoji 等 Unicode 码点大于 0xFFFF 的字符）

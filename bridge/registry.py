@@ -705,6 +705,7 @@ def normalize_params(tool: Tool, raw: Dict[str, Any]) -> Dict[str, Any]:
             if spec.options and value not in spec.options:
                 value = str(spec.default)
         else:
-            value = str(value).strip()[:200]
+            # 文本参数包含数据库/输出路径，200 字符会在长路径下被截断
+            value = str(value).strip()[:2000]
         result[spec.name] = value
     return result

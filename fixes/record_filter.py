@@ -68,6 +68,7 @@ from fixes.db_utils import (  # noqa: E402
     print_error,
     confirm_action,
     pause_for_user,
+    resolve_run_mode,
 )
 
 setup_fixes_module()
@@ -637,7 +638,7 @@ def run_duplicates_cli(args) -> None:
         print_error(f"数据库文件不存在: {db_path}")
         return
 
-    is_run = getattr(args, "run", False) or getattr(args, "yes", False)
+    is_run = resolve_run_mode(args)
     target_field = getattr(args, "field", "all")
     export_db_flag = getattr(args, "export_db", False)
     export_csv_flag = getattr(args, "export_csv", False)
@@ -832,7 +833,7 @@ def run_fanhao_cli(args) -> None:
         return
 
     mode = getattr(args, "mode", "scan")
-    is_run = getattr(args, "run", False) or getattr(args, "yes", False)
+    is_run = resolve_run_mode(args)
     as_csv = getattr(args, "export_csv", False)
 
     if mode == "scan":

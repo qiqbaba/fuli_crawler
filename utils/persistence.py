@@ -154,20 +154,16 @@ class SqlitePersistenceService:
         ]
         
         with self.lock:
-            self.cursor.execute("SELECT COUNT(*) FROM resources")
-            count_before = self.cursor.fetchone()[0]
-            
             self.cursor.executemany('''
                 INSERT OR IGNORE INTO resources (
                     title, publish_time, category, resource_link, pikpak_link, 
                     size, resource_format, link_type, url, pdf_path, source
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', params)
-            
-            self.cursor.execute("SELECT COUNT(*) FROM resources")
-            count_after = self.cursor.fetchone()[0]
-            
-            inserted = count_after - count_before
+
+            # executemany 的 rowcount 即实际插入行数，无需对整表做两次全量 COUNT(*)；
+            # 大库（数十万行）下每次翻页都全表统计会显著拖慢爬取速度。
+            inserted = max(self.cursor.rowcount, 0)
             skipped = len(data_list) - inserted
             return inserted, skipped
 

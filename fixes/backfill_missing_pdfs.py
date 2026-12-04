@@ -77,7 +77,8 @@ class PDFBackfiller:
 
             query = self.db.client.table('resources').select('id,title,url,publish_time,source,created_at')\
                 .eq('pdf_path', '')\
-                .order('created_at', desc=True)
+                .order('created_at', desc=True)\
+                .order('id', desc=True)
 
             if source and source.lower() != "all":
                 query = query.eq('source', source.lower())

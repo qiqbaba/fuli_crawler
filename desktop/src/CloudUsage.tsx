@@ -60,15 +60,15 @@ export default function CloudUsage() {
           <div className="aux-stats">
             <div>
               <span>Supabase 记录 / 配额 500 MB</span>
-              <strong>{data.supabase.ok ? `${(data.supabase.record_count ?? 0).toLocaleString('zh-CN')} 条 · ${data.supabase.size_human ?? '-'}` : '不可用'}</strong>
+              <strong>{data.supabase.ok ? `${(data.supabase.record_count ?? 0).toLocaleString('zh-CN')} 条 · ${data.supabase.size_human ?? '-'}` : data.supabase.reason === '未勾选' ? '未查询' : '不可用'}</strong>
             </div>
             <div>
               <span>R2 PDF / 配额 10 GB</span>
-              <strong>{data.r2.ok ? `${(data.r2.file_count ?? 0).toLocaleString('zh-CN')} 个 · ${data.r2.size_human ?? '-'}` : '不可用'}</strong>
+              <strong>{data.r2.ok ? `${(data.r2.file_count ?? 0).toLocaleString('zh-CN')} 个 · ${data.r2.size_human ?? '-'}` : data.r2.reason === '未勾选' ? '未查询' : '不可用'}</strong>
             </div>
             <div>
               <span>DynamoDB 条目 / 配额 25 GB</span>
-              <strong>{data.dynamodb.ok ? `${(data.dynamodb.item_count ?? 0).toLocaleString('zh-CN')} 条 · ${data.dynamodb.size_human ?? '-'}` : '不可用'}</strong>
+              <strong>{data.dynamodb.ok ? `${(data.dynamodb.item_count ?? 0).toLocaleString('zh-CN')} 条 · ${data.dynamodb.size_human ?? '-'}` : data.dynamodb.reason === '未勾选' ? '未查询' : '不可用'}</strong>
             </div>
           </div>
 

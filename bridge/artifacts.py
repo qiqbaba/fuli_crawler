@@ -15,7 +15,8 @@ from config import PROJECT_ROOT
 
 from . import db
 
-_SUFFIXES = ("*.bak", "*.db", "*.sqlite", "*.csv", "*.md", "*.json", "*.log")
+# 备份文件名为 <db>.bak_<tag>_<timestamp>，必须用 *.bak* 才能一并匹配
+_SUFFIXES = ("*.bak*", "*.db", "*.sqlite", "*.csv", "*.md", "*.json", "*.log")
 _KINDS = {
     ".bak": "备份",
     ".db": "导出库",
@@ -40,31 +41,60 @@ def _export_dir() -> str:
 
 
 def allowed_roots() -> List[str]:
+    """返回产物根目录（保留真实大小写，便于前端展示）。"""
     roots = [
         os.path.dirname(os.path.abspath(db.get_db_path())),
+        # 数据库可能位于项目外（如 ../seju/all_data.db），审计报告仍写在项目根目录
+        PROJECT_ROOT,
         _export_dir(),
         os.path.join(PROJECT_ROOT, "cache"),
         os.path.join(PROJECT_ROOT, "temp_profiles"),
     ]
     unique: List[str] = []
+    seen = set()
     for root in roots:
-        normalized = os.path.normcase(os.path.realpath(root))
-        if normalized not in unique:
-            unique.append(normalized)
+        real = os.path.realpath(root)
+        key = os.path.normcase(real)
+        if key not in seen:
+            seen.add(key)
+            unique.append(real)
     return unique
 
 
 def _under(root: str, path: str) -> bool:
+    """Windows 大小写不敏感，统一 normcase 后再比较。"""
     try:
-        return os.path.commonpath([root, path]) == root
+        normalized_root = os.path.normcase(os.path.realpath(root))
+    except OSError:
+        return False
+    try:
+        return os.path.commonpath(
+            [normalized_root, os.path.normcase(os.path.realpath(path))]
+        ) == normalized_root
     except ValueError:
         return False
+
+
+def _kind_for(path: str) -> str:
+    name = os.path.basename(path).lower()
+    if ".bak" in name:
+        return "备份"
+    return _KINDS.get(os.path.splitext(name)[1], "其他")
+
+
+def _is_allowed_artifact_name(path: str) -> bool:
+    name = os.path.basename(path).lower()
+    if ".bak" in name:
+        return True
+    return os.path.splitext(name)[1] in _ALLOWED_EXT
 
 
 def list_artifacts(limit: int = MAX_ITEMS) -> List[Dict[str, Any]]:
     """按修改时间倒序列出备份 / 导出产物，供前端直接下载或定位。"""
     seen = set()
     items: List[Dict[str, Any]] = []
+    # 正在使用的 SQLite 主库不是「产物」，避免在清单里被误当作导出库下载
+    live_db = os.path.normcase(os.path.realpath(db.get_db_path()))
     for root in allowed_roots():
         if not os.path.isdir(root):
             continue
@@ -79,6 +109,8 @@ def list_artifacts(limit: int = MAX_ITEMS) -> List[Dict[str, Any]]:
                 if stat.st_size == 0:
                     continue
                 key = os.path.normcase(os.path.realpath(path))
+                if key == live_db:
+                    continue
                 if key in seen:
                     continue
                 seen.add(key)
@@ -87,7 +119,7 @@ def list_artifacts(limit: int = MAX_ITEMS) -> List[Dict[str, Any]]:
                     "name": os.path.basename(real),
                     "path": real,
                     "dir": os.path.dirname(real),
-                    "kind": _KINDS.get(os.path.splitext(real)[1].lower(), "其他"),
+                    "kind": _kind_for(real),
                     "size_mb": round(stat.st_size / (1024 * 1024), 2),
                     "mtime": int(stat.st_mtime),
                 })
@@ -95,20 +127,35 @@ def list_artifacts(limit: int = MAX_ITEMS) -> List[Dict[str, Any]]:
 
 
 def resolve_for_request(raw: str) -> Optional[str]:
-    """只接受产物目录内的白名单后缀文件，或产物目录下的子目录。"""
+    """只接受产物清单内的文件，或产物根目录 / 清单文件所在目录。"""
     if not raw:
         return None
-    real = os.path.normcase(os.path.realpath(raw))
+    real = os.path.realpath(raw)
+    norm = os.path.normcase(real)
     if not any(_under(root, real) for root in allowed_roots()):
         return None
-    if os.path.isfile(raw):
-        if os.path.splitext(real)[1].lower() not in _ALLOWED_EXT:
+    if os.path.isfile(real):
+        if not _is_allowed_artifact_name(real):
             return None
-        return os.path.realpath(raw)
-    if os.path.isdir(raw):
+        # 白名单根目录可能是整个导出盘（如 D:\），若不限制为清单内文件，
+        # 接口会变成任意 .md/.json/.log 的本地文件下载器。
+        known_files = {
+            os.path.normcase(os.path.realpath(item["path"]))
+            for item in list_artifacts()
+        }
+        if norm not in known_files:
+            return None
+        return real
+    if os.path.isdir(real):
         # 只允许打开产物根目录或清单中文件所在的目录，避免借「打开目录」
         # 访问导出盘下的任意子目录
-        known = {os.path.normcase(os.path.realpath(item["dir"])) for item in list_artifacts()}
-        if real in known or real in allowed_roots():
-            return os.path.realpath(raw)
+        known_dirs = {
+            os.path.normcase(os.path.realpath(item["dir"]))
+            for item in list_artifacts()
+        }
+        root_dirs = {
+            os.path.normcase(os.path.realpath(root)) for root in allowed_roots()
+        }
+        if norm in known_dirs or norm in root_dirs:
+            return real
     return None

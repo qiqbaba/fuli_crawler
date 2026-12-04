@@ -99,6 +99,7 @@ from fixes.db_utils import (
     print_error,
     confirm_action,
     pause_for_user,
+    resolve_run_mode,
 )
 
 setup_fixes_module()
@@ -561,7 +562,7 @@ def run_fix_names_and_paths(args):
     unknown_year_dir = os.path.join(pdf_base, "Unknown_Year")
 
     print("=" * 60)
-    print(f"[*] 运行模式: {'【正式修复模式】' if args.run else '【预览模式 (Dry Run)】'}")
+    print(f"[*] 运行模式: {'【正式修复模式】' if args.run and not getattr(args, 'dry_run', False) else '【预览模式 (Dry Run)】'}")
     print(f"[*] 数据库路径: {db_path}")
     print(f"[*] PDF 根目录: {pdf_base}")
     print(f"[*] 未知年份 PDF 目录: {unknown_year_dir}")
@@ -644,8 +645,7 @@ def run_fix_names_and_paths(args):
                     print(f"[RESOLVED] 文件 {filename} 对应多个日期，已通过 pdf_path 匹配到唯一记录: ID={matched_rows[0][0]}, Date={unique_dates[0]}")
             else:
                 stats["conflict"] += 1
-                if args.verbose or True:
-                    print(f"[CONFLICT] 文件 {filename} 对应多个不同的数据库日期: {unique_dates}")
+                print(f"[CONFLICT] 文件 {filename} 对应多个不同的数据库日期: {unique_dates}")
                 continue
 
         matched_date = unique_dates[0]
@@ -675,8 +675,12 @@ def run_fix_names_and_paths(args):
     print("\n" + "=" * 60)
     print(f"[*] 分析完成！准备处理 {len(move_plans)} 个文件...")
 
-    do_run = args.run
-    if not do_run:
+    # --dry-run 具有最高优先级：即使同时给了 --run 也绝不写文件/写库
+    dry_run_flag = bool(getattr(args, "dry_run", False))
+    do_run = bool(args.run) and not dry_run_flag
+    if dry_run_flag:
+        print("[*] 已指定 --dry-run：仅输出修复计划，不移动文件、不写入数据库。")
+    elif not do_run:
         print("[*] 当前为预览模式，未执行任何操作。")
         try:
             confirm = input("[*] 检测完毕，是否直接开始移动文件并更新数据库？[y/N]: ").strip().lower()
@@ -696,11 +700,12 @@ def run_fix_names_and_paths(args):
                 if not os.path.exists(dst_dir):
                     os.makedirs(dst_dir, exist_ok=True)
                 os.rename(src_path, dst_path)
-                abs_dst_path = os.path.abspath(dst_path)
+                # 统一写回相对路径（pdf/年份/文件名.pdf），与爬虫入库格式保持一致
+                new_pdf_path = to_relative_path(dst_path)
                 id_placeholders = ",".join("?" for _ in matched_ids)
                 cursor.execute(
                     f"UPDATE resources SET pdf_path = ? WHERE id IN ({id_placeholders})",
-                    [abs_dst_path] + matched_ids)
+                    [new_pdf_path] + matched_ids)
                 success_moved += 1
             except Exception as e:
                 print(f"[-] 移动文件失败 {os.path.basename(src_path)}: {e}")
@@ -831,11 +836,12 @@ def run_fix_names_and_paths(args):
             if do_run:
                 try:
                     os.rename(src_path, dst_path)
-                    abs_dst_path = os.path.abspath(dst_path)
+                    # 统一写回相对路径（pdf/年份/文件名.pdf），与爬虫入库格式保持一致
+                    new_pdf_path = to_relative_path(dst_path)
                     id_placeholders = ",".join("?" for _ in matched_ids)
                     cursor.execute(
                         f"UPDATE resources SET pdf_path = ? WHERE id IN ({id_placeholders})",
-                        [abs_dst_path] + matched_ids
+                        [new_pdf_path] + matched_ids
                     )
                     phase2_success += 1
                 except Exception as e:
@@ -881,9 +887,11 @@ def _pdf_file_exists(pdf_path: str) -> bool:
 def run_redownload_small_pdfs(args):
     db_path = get_db_path()
     pdf_base = os.path.abspath(PDF_BASE_DIR)
+    dry_run_flag = bool(getattr(args, "dry_run", False))
+    do_run = resolve_run_mode(args, allow_yes=False)
 
     print("=" * 60)
-    print(f"[*] 运行模式: {'【正式修复模式 (重下/覆盖/域名自愈)】' if args.run else '【预览模式 (Dry Run)】'}")
+    print(f"[*] 运行模式: {'【正式修复模式 (重下/覆盖/域名自愈)】' if do_run else '【预览模式 (Dry Run)】'}")
     print(f"[*] 数据库路径: {db_path}")
     print(f"[*] PDF 根目录: {pdf_base}")
     print("=" * 60)
@@ -974,7 +982,6 @@ def run_redownload_small_pdfs(args):
         conn.close()
         return
 
-    do_run = args.run
     if not do_run:
         print("\n" + "=" * 60)
         print("                  需要重新下载的 PDF 预览")
@@ -988,14 +995,18 @@ def run_redownload_small_pdfs(args):
         if len(to_download) > preview_limit:
             print(f"... 还有 {len(to_download) - preview_limit} 个文件未列出")
         print("\n[*] 预览结束。")
-        try:
-            confirm = input("[*] 检测完毕，是否直接开始重新下载、域名自愈并覆盖修复？[y/N]: ").strip().lower()
-            if confirm in ('y', 'yes'):
-                do_run = True
-        except (KeyboardInterrupt, EOFError):
-            print("\n[-] 运行已取消")
-            conn.close()
-            return
+        if dry_run_flag:
+            # --dry-run 优先：即使用户在预览后想确认，也不能进入写文件/写库流程
+            print("[*] 已指定 --dry-run：仅输出预览，不重新下载、不修改数据库。")
+        else:
+            try:
+                confirm = input("[*] 检测完毕，是否直接开始重新下载、域名自愈并覆盖修复？[y/N]: ").strip().lower()
+                if confirm in ('y', 'yes'):
+                    do_run = True
+            except (KeyboardInterrupt, EOFError):
+                print("\n[-] 运行已取消")
+                conn.close()
+                return
 
     if not do_run:
         print("[*] 未重新下载任何文件。")
@@ -1293,11 +1304,12 @@ class MissingPDFDownloader:
 def run_rebuild(args):
     db_path = getattr(args, "db", None) or get_db_path()
     base_dir = os.path.abspath(PDF_BASE_DIR)
-    project_dir = os.path.dirname(base_dir)
+    project_dir = PROJECT_ROOT
     workers = getattr(args, "workers", 4) or 4
+    do_run = resolve_run_mode(args, allow_yes=False)
 
     print("=" * 60)
-    print(f"[*] 运行模式: {'【正式修复模式】' if args.run else '【预览模式 (Dry Run)】'}")
+    print(f"[*] 运行模式: {'【正式修复模式】' if do_run else '【预览模式 (Dry Run)】'}")
     print(f"[*] 数据库路径: {db_path}")
     print(f"[*] 项目根目录: {project_dir}")
     print(f"[*] PDF 根目录: {base_dir}")
@@ -1309,7 +1321,7 @@ def run_rebuild(args):
         sys.exit(1)
     if not os.path.exists(base_dir):
         print(f"[*] 创建 PDF 根目录: {base_dir}")
-        if args.run:
+        if do_run:
             os.makedirs(base_dir, exist_ok=True)
 
     print("[*] 正在扫描 PDF 物理文件...")
@@ -1333,7 +1345,10 @@ def run_rebuild(args):
 
     for r_id, title, pdf_path, url, publish_time, source in rows:
         rel_path = to_relative_path(pdf_path)
-        norm_abs_path = os.path.abspath(os.path.join(project_dir, rel_path))
+        # 数据库相对路径以 pdf/ 开头，而 PDF_BASE_DIR 本身就是 PDF 根目录，
+        # 需要先剥离前缀再拼接，否则会把全部记录误判为物理缺失。
+        rel_under_base = rel_path[4:] if rel_path.startswith("pdf/") else rel_path
+        norm_abs_path = os.path.abspath(os.path.join(base_dir, rel_under_base))
         if norm_abs_path.lower() in phys_files:
             if pdf_path != rel_path:
                 needs_update_to_relative.append((r_id, rel_path))
@@ -1353,7 +1368,7 @@ def run_rebuild(args):
 
     # --- 路径相对化 ---
     if needs_update_to_relative:
-        if args.run:
+        if do_run:
             print("[*] 正在执行相对路径纠偏更新数据库...")
             success_update = 0
             for r_id, rel_path in needs_update_to_relative:
@@ -1376,7 +1391,7 @@ def run_rebuild(args):
     if missing_records:
         if args.skip_download:
             print("[*] 参数指定跳过重新下载缺失文件。")
-        elif not args.run:
+        elif not do_run:
             print(f"\n[PLAN] 发现 {len(missing_records)} 个物理缺失的文件（示例前 5 个）：")
             for rec in missing_records[:5]:
                 print(f"  - ID: {rec['id']} | 标题: {rec['title']} | 日期: {rec['publish_time']} | 来源: {rec['source']}")
@@ -1442,10 +1457,17 @@ def _move_orphans_to_root(db_path, pdf_base, args):
     for row in db_rows:
         r_id, r_title, r_publish_time, r_pdf_path, r_url = row
         if r_pdf_path:
-            rel = r_pdf_path.replace('\\', '/')
-            db_by_relpath[rel.lower()] = row
-            abs_p = os.path.abspath(os.path.join(pdf_base, '..', rel)).lower()
-            db_by_abspath[abs_p] = row
+            rel = r_pdf_path.replace('\\', '/').lstrip('/')
+            # 磁盘扫描得到的 rel 是相对 PDF 根目录（如 2025/x.pdf），数据库里多是
+            # pdf/2025/x.pdf。必须剥离 pdf/ 前缀后再比对，否则相对路径永远匹配不上。
+            db_rel = rel[4:] if rel.lower().startswith('pdf/') else rel
+            db_by_relpath[db_rel.lower()] = row
+            try:
+                abs_p = os.path.abspath(os.path.join(pdf_base, db_rel)).lower()
+            except ValueError:
+                abs_p = ""
+            if abs_p:
+                db_by_abspath[abs_p] = row
             fn = os.path.basename(rel).lower()
             db_by_filename[fn].append(row)
         if r_title:
@@ -1510,7 +1532,7 @@ def _move_orphans_to_root(db_path, pdf_base, args):
             truly_orphan.append((filename, full_path, year_folder))
 
     # 4. 执行自动关联（将关联到的 pdf_path 写入数据库，需显式 --run）
-    run_now = bool(getattr(args, "run", False))
+    run_now = resolve_run_mode(args, allow_yes=False)
     if associated:
         if not run_now:
             print(f"\n[*] 【预览】发现 {len(associated)} 个PDF文件可通过标题匹配到数据库记录（pdf_path 为空），"
@@ -1747,7 +1769,7 @@ def _restore_orphans_from_root(db_path, pdf_base, args):
         return
 
     # 5. 询问是否移动（必须显式 --run）
-    if not getattr(args, "run", False):
+    if not resolve_run_mode(args, allow_yes=False):
         print(f"\n[*] 【预览模式】发现 {len(restore_plans)} 个可恢复文件，如需移动请附加 --run。")
         conn.close()
         return
@@ -1854,7 +1876,7 @@ def run_associate(args):
     """扫描未关联/断链的物理 PDF 文件，智能匹配回填数据库 resources 表"""
     project_root = PROJECT_ROOT
     target_db = getattr(args, "db", None) or get_db_path()
-    run_mode = getattr(args, "run", False)
+    run_mode = resolve_run_mode(args, allow_yes=False)
 
     print("=" * 70)
     print("[*] 启动 PDF 孤儿文件与断链记录智能关联程序")
@@ -1867,17 +1889,19 @@ def run_associate(args):
         print(f"[-] 错误: 数据库文件不存在: {target_db}")
         return
 
-    # 1. 扫描磁盘上所有 PDF 物理文件
+    # 1. 扫描磁盘上所有 PDF 物理文件（实际根目录由 config.PDF_BASE_DIR 决定）
     print("[*] 正在扫描磁盘 PDF 物理文件...")
-    disk_pdfs = {}  # norm_rel_path_lower -> (rel_p, abs_p, size)
-    for root, dirs, files in os.walk(project_root):
-        if any(ig in root for ig in [".venv", ".git", ".vscode", "__pycache__", ".agents"]):
-            continue
+    pdf_base = os.path.abspath(PDF_BASE_DIR)
+    disk_pdfs = {}  # 相对 PDF 根目录的路径(lower) -> (rel_p, abs_p, size)
+    for root, dirs, files in os.walk(pdf_base):
         for f in files:
             if f.lower().endswith(".pdf"):
                 abs_p = os.path.join(root, f)
-                rel_p = os.path.relpath(abs_p, project_root).replace("\\", "/")
-                sz = os.path.getsize(abs_p)
+                rel_p = os.path.relpath(abs_p, pdf_base).replace("\\", "/")
+                try:
+                    sz = os.path.getsize(abs_p)
+                except OSError:
+                    continue
                 disk_pdfs[rel_p.lower()] = (rel_p, abs_p, sz)
 
     print(f"[+] 磁盘共发现 {len(disk_pdfs)} 个 PDF 物理文件。")
@@ -1893,13 +1917,26 @@ def run_associate(args):
 
     known_sources = set(r["source"].lower() for r in rows if r["source"])
 
+    def _db_rel_path(raw_path: str) -> str:
+        """把数据库 pdf_path 归一化为相对 PDF 根目录的路径（兼容绝对/相对写法）"""
+        raw = str(raw_path or "").strip()
+        if not raw:
+            return ""
+        if os.path.isabs(raw):
+            try:
+                return os.path.relpath(raw, pdf_base).replace("\\", "/")
+            except ValueError:
+                return os.path.basename(raw)
+        clean = raw.replace("\\", "/").lstrip("/")
+        return clean[4:] if clean.startswith("pdf/") else clean
+
     # 建立数据库引用与标题索引
     db_path_map = defaultdict(list)
     db_by_sanitized_title_and_source = defaultdict(list)
     db_by_sanitized_title = defaultdict(list)
 
     for r in rows:
-        p = normalize_rel_path(r["pdf_path"], project_root)
+        p = _db_rel_path(r["pdf_path"])
         if p:
             db_path_map[p.lower()].append(r)
 
@@ -1945,33 +1982,36 @@ def run_associate(args):
             pure_orphan_count += 1
             continue
 
+        # 统一写回数据库时的相对路径写法（与爬虫保持一致：pdf/年份/文件名.pdf）
+        db_rel_p = f"pdf/{rel_p}"
+
         # 优先寻找未分配过的空路径记录
         empty_recs = [
             r for r in matched_recs
-            if not normalize_rel_path(r["pdf_path"], project_root) and r["id"] not in assigned_record_ids
+            if not _db_rel_path(r["pdf_path"]) and r["id"] not in assigned_record_ids
         ]
         # 其次寻找未分配过的断链记录 (路径文件已不存在)
         broken_recs = [
             r for r in matched_recs
-            if normalize_rel_path(r["pdf_path"], project_root)
-            and normalize_rel_path(r["pdf_path"], project_root).lower() not in disk_pdfs
+            if _db_rel_path(r["pdf_path"])
+            and _db_rel_path(r["pdf_path"]).lower() not in disk_pdfs
             and r["id"] not in assigned_record_ids
         ]
         # 检查是否已有其他有效记录
         valid_recs = [
             r for r in matched_recs
-            if normalize_rel_path(r["pdf_path"], project_root)
-            and normalize_rel_path(r["pdf_path"], project_root).lower() in disk_pdfs
+            if _db_rel_path(r["pdf_path"])
+            and _db_rel_path(r["pdf_path"]).lower() in disk_pdfs
         ]
 
         if empty_recs:
             target_r = empty_recs[0]
             assigned_record_ids.add(target_r["id"])
-            fill_empty_plan.append((target_r["id"], target_r["title"], "", rel_p, target_r["source"]))
+            fill_empty_plan.append((target_r["id"], target_r["title"], "", db_rel_p, target_r["source"]))
         elif broken_recs:
             target_r = broken_recs[0]
             assigned_record_ids.add(target_r["id"])
-            repair_broken_plan.append((target_r["id"], target_r["title"], target_r["pdf_path"], rel_p, target_r["source"]))
+            repair_broken_plan.append((target_r["id"], target_r["title"], target_r["pdf_path"], db_rel_p, target_r["source"]))
         elif valid_recs:
             duplicate_kept_count += 1
         else:
@@ -2049,7 +2089,7 @@ def run_clean_missing_records(args):
     """清理数据库中对应物理 PDF 文件已不存在的残留记录（强制级联清理关联 PDF）"""
     db_path = get_db_path(getattr(args, "db", None))
     scope = getattr(args, "scope", "unknown")
-    is_run = getattr(args, "run", False) or getattr(args, "yes", False)
+    is_run = resolve_run_mode(args)
 
     print_banner("清理物理缺失 PDF 对应的数据库脏记录")
     print(f"[*] 运行模式: {'【正式删除模式 (RUN)】' if is_run else '【预览模式 (DRY RUN)】'}")
@@ -2072,14 +2112,14 @@ def run_clean_missing_records(args):
     rows = cursor.fetchall()
     print_step(f"数据库中待检查记录数: {len(rows)}")
 
-    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     to_delete = []
 
     for r_id, title, pdf_path in rows:
         if not pdf_path:
             continue
-        abs_p = pdf_path if os.path.isabs(pdf_path) else os.path.join(project_root, pdf_path)
-        if not os.path.exists(abs_p):
+        # 必须兼容 config.PDF_BASE_DIR（本地默认在项目外的 E:\hide\fuli_pdf），
+        # 否则所有「pdf/YYYY/xxx.pdf」记录都会被误判为缺失并整库删除。
+        if not _pdf_file_exists(pdf_path):
             to_delete.append((r_id, title, pdf_path))
 
     print_step(f"发现物理文件已不存在但数据库中残留的记录数: {len(to_delete)}")
@@ -2126,7 +2166,7 @@ def run_clean_missing_records(args):
 # ===================================================================
 def run_dedup(args):
     from fixes.pdf_dedup import run_pdf_dedup
-    is_run = getattr(args, "run", False) or getattr(args, "yes", False)
+    is_run = resolve_run_mode(args)
     run_pdf_dedup(
         mode=getattr(args, "mode", "all"),
         keep=getattr(args, "keep", "primary"),

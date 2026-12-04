@@ -489,8 +489,9 @@ def delete_all_objects(client, objects, dry_run=False, max_workers=10):
                 ok, fail = future.result()
                 deleted += ok
                 failed += fail
-            except Exception as e:
+            except Exception as exc:
                 failed += b_len
+                print(f"  [-] 批次删除任务异常: {exc}")
 
             done_count += b_len
             if (done_count // report_interval > last_reported // report_interval) or (done_count == total):

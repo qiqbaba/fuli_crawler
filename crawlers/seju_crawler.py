@@ -36,48 +36,42 @@ class SejuCrawler(PlaywrightBaseCrawler):
         return self.base_url.format(page_num)
 
     def _wait_for_cloudflare_bypass(self, page, timeout_sec=60):
-        """检测并等待 Cloudflare Challenge (Just a moment...) 页面自动重定向通过。
-        
-        优先使用 page.wait_for_url() 等待非 Cloudflare URL，减少轮询次数。
-        若 wait_for_url 超时，则回退到轻量轮询（仅检查 title）。
+        """检测并等待 Cloudflare Challenge (Just a moment...) 页面自动通过。
+
+        Challenge 页面通常直接托管在站点自身域名下，URL 里并不包含
+        "cloudflare"，因此不能先等「URL 不含 cloudflare」——那样在页面刚加载时
+        条件立即成立，会直接判定已放行，真正用于检查标题的轮询分支永远不会执行，
+        后续拿到的仍是验证页面 HTML。
+        正确做法：先检查标题/URL 判断是否处于验证页，确认处于验证页后再轮询等待。
         """
         from config import is_local_mode
-        start_time = time.time()
-        
-        # 第一步：尝试用 wait_for_url 等待跳转到非 Cloudflare URL
-        try:
-            page.wait_for_url(
-                lambda url: "cloudflare" not in url.lower(),
-                timeout=timeout_sec * 1000
-            )
-            self.log.info("[+] 已通过 wait_for_url 绕过 Cloudflare。当前 URL: %s", page.url)
+
+        def _is_challenge() -> bool:
+            try:
+                title = page.title() or ""
+                if "Just a moment" in title or "Attention Required" in title:
+                    return True
+                url = (page.url or "").lower()
+                return "challenges.cloudflare.com" in url
+            except Exception:
+                return False
+
+        if not _is_challenge():
             return True
-        except Exception:
-            # wait_for_url 超时，回退到轻量轮询
-            pass
-        
-        # 第二步：回退轮询（仅检查 title，减少 page.title() 调用频率）
+
+        if is_local_mode():
+            self.log.warning("[!] 【有头辅助提示】检测到 Cloudflare 验证页，若长时间未通过，请在浏览器窗口中手动完成验证。")
+
+        start_time = time.time()
         while time.time() - start_time < timeout_sec:
             try:
-                title = page.title()
-                if "Just a moment..." in title:
-                    if is_local_mode():
-                        self.log.warning("[!] 【有头辅助提示】检测到验证码，若卡在此处，请在弹出的浏览器窗口中手动完成验证。")
-                    time.sleep(2.0)  # 增加间隔，减少轮询次数
-                else:
-                    self.log.info("[+] 疑似已绕过 Cloudflare。当前 Title: '%s', URL: %s", title, page.url)
-                    return True
-            except Exception as e:
-                self.log.error("[-] 检查 Cloudflare 状态时异常: %s", e)
-                time.sleep(2.0)
-        
-        # 最终检查
-        try:
-            final_title = page.title()
-            if "Just a moment..." not in final_title and "cloudflare" not in page.url:
+                page.wait_for_load_state("domcontentloaded", timeout=5000)
+            except Exception:
+                pass
+            time.sleep(2.0)
+            if not _is_challenge():
+                self.log.info("[+] 已通过 Cloudflare 验证。当前 Title: '%s', URL: %s", page.title(), page.url)
                 return True
-        except Exception:
-            pass
         return False
 
     def _destroy_thread_resources(self):
@@ -201,7 +195,7 @@ class SejuCrawler(PlaywrightBaseCrawler):
                 return html_text, current_url, sub_page
             except Exception as err:
                 last_err = err
-                self.log.error("[-] 使用 Playwright 抓取子页面 %s 异常 (第 %s/3 次): %s", sub_url, attempt, err)
+                self.log.error("[-] 使用 Playwright 抓取子页面 %s 异常 (第 %s/%s 次): %s", sub_url, attempt, max_retries, err)
                 from config import is_proxy_manager_enabled
                 if is_proxy_manager_enabled():
                     manager = get_proxy_manager()
@@ -211,7 +205,7 @@ class SejuCrawler(PlaywrightBaseCrawler):
                             manager.report_failure(proxy_url)
         
         # 所有重试均失败
-        self.log.error("[-] 子页面 %s 抓取失败（3 次重试均已耗尽）: %s", sub_url, last_err)
+        self.log.error("[-] 子页面 %s 抓取失败（%s 次重试均已耗尽）: %s", sub_url, max_retries, last_err)
         self._destroy_thread_resources()
         return None, None, None
 

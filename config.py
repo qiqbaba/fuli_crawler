@@ -112,10 +112,11 @@ def is_local_mode():
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 
-# 本地 SQLite 回退路径（优先检查项目根目录，跨平台兼容）
+# 本地 SQLite 回退路径（优先检查历史 seju 目录，最后回退到项目根目录主库，跨平台兼容）
 _LOCAL_DB_PATHS = [
     os.path.join(PROJECT_ROOT, "..", "seju", "all_data.db"),
-    os.path.join(PROJECT_ROOT, "..", "..", "seju", "all_data.db")
+    os.path.join(PROJECT_ROOT, "..", "..", "seju", "all_data.db"),
+    os.path.join(PROJECT_ROOT, "all_data.db"),
 ]
 DB_PATHS = _LOCAL_DB_PATHS
 
