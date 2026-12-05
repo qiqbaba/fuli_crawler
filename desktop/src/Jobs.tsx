@@ -134,13 +134,19 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
   const [submitting, setSubmitting] = useState(false)
   const logRef = useRef<HTMLDivElement>(null)
   const requestSeq = useRef(0)
+  // 区分「用户刚提交的任务」与「从最近任务打开的旧任务」：
+  // 前者即使瞬间完成也必须刷新统计，后者不应触发全量刷新。
+  const justSubmitted = useRef(false)
 
   const jobsQuery = useQuery({
     queryKey: ['jobs'],
     queryFn: api.jobs,
     refetchInterval: 4000,
   })
-  const recentJobs = (jobsQuery.data?.jobs ?? []).slice(0, 12)
+  const groupToolIds = new Set(tools.map((tool) => tool.id))
+  const recentJobs = (jobsQuery.data?.jobs ?? [])
+    .filter((job) => groupToolIds.has(job.tool_id))
+    .slice(0, 12)
 
   const queryClient = useQueryClient()
   const statsQuery = useQuery({
@@ -154,8 +160,19 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
     enabled: selected?.id === 'warmup-cache',
   })
 
+  const previousStatus = useRef<string | null>(null)
   useEffect(() => {
-    if (!status || !TERMINAL.has(status.status)) return
+    const next = status?.status ?? null
+    const previous = previousStatus.current
+    previousStatus.current = next
+    if (!next || !TERMINAL.has(next)) return
+    const submittedNow = justSubmitted.current
+    if (submittedNow) {
+      justSubmitted.current = false
+    } else if (previous === null || TERMINAL.has(previous)) {
+      // 打开历史任务时状态可能直接从 null 变为终态，不应触发全量刷新
+      return
+    }
     queryClient.invalidateQueries({ queryKey: ['artifacts'] })
     queryClient.invalidateQueries({ queryKey: ['cache-overview'] })
     queryClient.invalidateQueries({ queryKey: ['stats'] })
@@ -174,6 +191,7 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
   useEffect(() => {
     if (!jobId) return
     let disposed = false
+    let doneReceived = false
     const source = new EventSource(jobStreamUrl(jobId))
     source.onmessage = (event) => {
       try {
@@ -200,6 +218,7 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
     }
     source.addEventListener('status', readState)
     source.addEventListener('done', (event) => {
+      doneReceived = true
       try {
         const payload = JSON.parse((event as MessageEvent).data) as {
           status?: string
@@ -222,13 +241,13 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
     })
     source.onerror = () => {
       source.close()
-      if (disposed) return
+      if (disposed || doneReceived) return
       setError('日志连接中断，已读取任务最新快照；可从「最近任务」重新打开该任务')
       void jobsQuery.refetch()
       void api.job(jobId).then((snapshot) => {
         if (disposed) return
         setStatus(snapshot)
-        if (snapshot.logs) setLogs(snapshot.logs)
+        if (snapshot.logs) setLogs(snapshot.logs.slice(-2000))
       }).catch(() => {
         // 任务已被淘汰时保留当前控制台内容
       })
@@ -275,22 +294,20 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
     if (!selected) return
     setSubmitting(true)
     setError('')
-    setLogs([])
-    setStatus(null)
-    setJobId(null)
     const seq = ++requestSeq.current
     try {
       const payload: Record<string, unknown> = { ...values }
       const job = await api.createJob(selected.id, payload)
       if (seq !== requestSeq.current) return
-      // 日志统一由 SSE 从头回放，避免 POST 响应里已有的少量日志被重复追加
+      // 只有创建成功后才清空旧控制台；创建失败时保留正在观看的任务状态。
       setLogs([])
       setStatus(job)
       setJobId(job.id)
+      justSubmitted.current = true
     } catch (cause) {
       if (seq === requestSeq.current) setError(String(cause))
     } finally {
-      if (seq === requestSeq.current) setSubmitting(false)
+      setSubmitting(false)
     }
   }
 

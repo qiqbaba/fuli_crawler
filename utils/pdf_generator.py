@@ -390,9 +390,11 @@ class PDFGenerator:
             from datetime import datetime
             publish_date = datetime.now().strftime("%Y-%m-%d")
 
-        local_path = self._get_pdf_local_tmp_path(publish_date, title, source_name)
-
+        # 路径计算与文件创建也必须在 try 内：超长标题/目录不可写时
+        # 应返回空字符串走重试/跳过，而不是把异常抛给上层中断整条记录。
+        local_path = ""
         try:
+            local_path = self._get_pdf_local_tmp_path(publish_date, title, source_name)
             if is_reuse_page:
                 # 先清空可能存在的旧路由，防止路由链式累加和泄漏
                 try:
@@ -491,11 +493,14 @@ class PDFGenerator:
                     page.unroute("**/*")
                 except Exception:
                     pass
-                page.close()
+                try:
+                    page.close()
+                except Exception:
+                    pass
                 page = None
         except Exception as e:
             logger.error("PDF 生成失败: %s", e)
-            if os.path.exists(local_path):
+            if local_path and os.path.exists(local_path):
                 try:
                     os.remove(local_path)
                 except OSError:

@@ -158,14 +158,15 @@ def resolve_pdf_path(pdf_path: str, project_root: Optional[str] = None) -> str:
 # 2. 统一导出路径与导出处理器 (默认 DB，支持 CSV/JSON)
 # ===================================================================
 
-def get_export_dir(sub_dir: Optional[str] = None) -> str:
+def get_export_dir(sub_dir: Optional[str] = "fuli_export") -> str:
     """获取统一的导出目录路径
 
     规则：
     1. 优先读取环境变量 EXPORT_DIR 或 CSV_OUTPUT_DIR
     2. 优先使用 D:\\ 盘根目录（若 D 盘存在）
     3. 若 D 盘不存在，则使用项目根目录下的 temp_profiles 目录
-    4. 若指定了 sub_dir，则在其下方创建子目录
+    4. 默认在基准目录下使用 fuli_export 专用子目录，避免工作台产物清单
+       扫描到盘符根目录并暴露任意本地文件；指定 sub_dir 可覆盖子目录名
 
     Returns:
         已确保存在的导出目录绝对路径
@@ -518,7 +519,7 @@ def format_size(num_bytes: float) -> str:
     return f"{num_bytes:.0f} B"
 
 
-def vacuum_db(conn: sqlite3.Connection) -> None:
+def vacuum_db(conn: sqlite3.Connection) -> bool:
     """执行 VACUUM 释放已删除记录占用的数据库磁盘空间"""
     print("[*] 正在执行 VACUUM 压缩数据库以回收磁盘空间...")
     try:
@@ -530,8 +531,10 @@ def vacuum_db(conn: sqlite3.Connection) -> None:
         conn.isolation_level = None
         conn.execute("VACUUM")
         print("[+] 数据库压缩完成！")
+        return True
     except Exception as e:
         print(f"[-] VACUUM 执行失败: {e}")
+        return False
     finally:
         try:
             conn.isolation_level = old_iso

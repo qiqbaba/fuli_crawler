@@ -23,11 +23,12 @@ export default function CloudUsage() {
       <div className="usage-head">
         <div className="panel-title">多云用量监控（只读）</div>
         <div className="usage-controls">
-          <label><input type="checkbox" checked={params.supabase} onChange={() => toggle('supabase')} /> Supabase</label>
-          <label><input type="checkbox" checked={params.r2} onChange={() => toggle('r2')} /> R2</label>
-          <label><input type="checkbox" checked={params.dynamodb} onChange={() => toggle('dynamodb')} /> DynamoDB</label>
+          <label><input type="checkbox" disabled={query.isPending} checked={params.supabase} onChange={() => toggle('supabase')} /> Supabase</label>
+          <label><input type="checkbox" disabled={query.isPending} checked={params.r2} onChange={() => toggle('r2')} /> R2</label>
+          <label><input type="checkbox" disabled={query.isPending} checked={params.dynamodb} onChange={() => toggle('dynamodb')} /> DynamoDB</label>
           <select
             value={params.year}
+            disabled={query.isPending}
             onChange={(event) => setParams((previous) => ({ ...previous, year: event.target.value }))}
             title="R2 统计年份"
           >

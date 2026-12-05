@@ -351,6 +351,14 @@ class DynamoDBDeduplicationService:
                         if key_val and key_val in key_to_original:
                             for orig_url in key_to_original[key_val]:
                                 existing.add(orig_url)
+                    # 重试轮次命中的 key 同样要回写去重缓存，否则后续每次都要重新查询
+                    with self._lock:
+                        for item in responses:
+                            key_val = item.get("url", {}).get("S")
+                            if key_val:
+                                self._cached_urls.add(key_val)
+                                self._url_bloom.add(key_val)
+                                self._bloom_dirty = True
                     unprocessed = response.get("UnprocessedKeys", {}).get(self.table_name, {})
                 if unprocessed and "Keys" in unprocessed and unprocessed["Keys"]:
                     logger.warning("AWS DynamoDB filter_existing_urls 有 %s 个未处理 Keys，已超过最大重试次数 %s", len(unprocessed['Keys']), max_retries)

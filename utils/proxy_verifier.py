@@ -5,12 +5,26 @@
 import random
 import asyncio
 import aiohttp
+import threading
 import time
 from typing import List, Dict, Optional, Callable
 from aiohttp_socks import ProxyConnector
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+# 代理字典会被验证线程与爬虫线程同时读写，所有统计字段更新必须持有同一把锁。
+PROXY_STATE_LOCK = threading.RLock()
+
+
+def _update_proxy_stats(proxy: Dict, success: bool) -> None:
+    """在共享锁内原子更新代理的成功/失败计数与评分。"""
+    with PROXY_STATE_LOCK:
+        if success:
+            proxy["success_count"] = proxy.get("success_count", 0) + 1
+        else:
+            proxy["fail_count"] = proxy.get("fail_count", 0) + 1
+        proxy["score"] = proxy.get("success_count", 0) - 3 * proxy.get("fail_count", 0)
 
 # 测试目标URL（用于验证代理是否可用）
 PROXY_TEST_URLS = [
@@ -93,8 +107,9 @@ class ProxyVerifier:
         current_test_url = test_url or self.test_url
         current_expected_content = expected_content or self.expected_content
 
-        # 在多协程验证队列开始前，将待校验代理按历史评分 score 降序排序，优先测试表现好的代理
-        proxies.sort(key=lambda x: x.get("score", 0.0), reverse=True)
+        # 在多协程验证队列开始前，将待校验代理按历史评分 score 降序排序，优先测试表现好的代理。
+        # 传进来的通常是 ProxyPool._proxies（跨线程共享列表），不能原地 sort。
+        proxies = sorted(proxies, key=lambda x: x.get("score", 0.0), reverse=True)
 
         logger.info(
             "开始异步验证 %s 个代理（冲刺并发: %s，降级并发: %s，超时: %ss，目标数: %s，测试目标: %s，源: %s）...",
@@ -150,14 +165,12 @@ class ProxyVerifier:
                             ip, port_str = address.split(":", 1)
                             port = int(port_str)
                         except ValueError:
-                            proxy["fail_count"] = proxy.get("fail_count", 0) + 1
-                            proxy["score"] = proxy.get("success_count", 0) - 3 * proxy["fail_count"]
+                            _update_proxy_stats(proxy, False)
                             continue
 
                         tcp_ok = await _check_tcp_port(ip, port, timeout=min(verify_timeout, 1.5))
                         if not tcp_ok:
-                            proxy["fail_count"] = proxy.get("fail_count", 0) + 1
-                            proxy["score"] = proxy.get("success_count", 0) - 3 * proxy["fail_count"]
+                            _update_proxy_stats(proxy, False)
                             continue
 
                         # 2. 完整协议与连通性检测
@@ -194,13 +207,13 @@ class ProxyVerifier:
                                         
                                         if is_valid:
                                             if not stop_event.is_set():
-                                                proxy["success_count"] = proxy.get("success_count", 0) + 1
-                                                proxy["score"] = proxy["success_count"] - 3 * proxy.get("fail_count", 0)
+                                                _update_proxy_stats(proxy, True)
                                                 
-                                                if source:
-                                                    if "valid_sources" not in proxy or not isinstance(proxy["valid_sources"], set):
-                                                        proxy["valid_sources"] = set()
-                                                    proxy["valid_sources"].add(source)
+                                                with PROXY_STATE_LOCK:
+                                                    if source:
+                                                        if "valid_sources" not in proxy or not isinstance(proxy["valid_sources"], set):
+                                                            proxy["valid_sources"] = set()
+                                                        proxy["valid_sources"].add(source)
                                                 
                                                 working.append(proxy)
                                                 if on_proxy_valid:
@@ -211,16 +224,13 @@ class ProxyVerifier:
                                                 if len(working) >= target_count:
                                                     stop_event.set()
                                         else:
-                                            proxy["fail_count"] = proxy.get("fail_count", 0) + 1
-                                            proxy["score"] = proxy.get("success_count", 0) - 3 * proxy["fail_count"]
+                                            _update_proxy_stats(proxy, False)
                                     else:
-                                        proxy["fail_count"] = proxy.get("fail_count", 0) + 1
-                                        proxy["score"] = proxy.get("success_count", 0) - 3 * proxy["fail_count"]
+                                        _update_proxy_stats(proxy, False)
                         except asyncio.CancelledError:
                             break
                         except Exception:
-                            proxy["fail_count"] = proxy.get("fail_count", 0) + 1
-                            proxy["score"] = proxy.get("success_count", 0) - 3 * proxy["fail_count"]
+                            _update_proxy_stats(proxy, False)
                         finally:
                             # ClientSession 只负责关闭它自己创建的 connector；外部传入的
                             # connector 必须显式关闭，否则每个被验证的代理都会泄漏一个
@@ -233,8 +243,7 @@ class ProxyVerifier:
                     except asyncio.CancelledError:
                         break
                     except Exception:
-                        proxy["fail_count"] = proxy.get("fail_count", 0) + 1
-                        proxy["score"] = proxy.get("success_count", 0) - 3 * proxy["fail_count"]
+                        _update_proxy_stats(proxy, False)
                     finally:
                         queue.task_done()
                         if not stop_event.is_set():

@@ -31,24 +31,23 @@ MAX_ITEMS = 60
 
 
 def _export_dir() -> str:
-    """与 fixes 侧所有导出任务共用同一个目录解析规则。"""
+    """与 fixes 侧所有导出任务共用同一个目录解析规则（默认 fuli_export 子目录）。"""
     try:
         from fixes.db_utils import get_export_dir
 
         return get_export_dir()
     except Exception:
-        return os.path.join(PROJECT_ROOT, "temp_profiles")
+        return os.path.join(PROJECT_ROOT, "temp_profiles", "fuli_export")
 
 
 def allowed_roots() -> List[str]:
     """返回产物根目录（保留真实大小写，便于前端展示）。"""
     roots = [
-        os.path.dirname(os.path.abspath(db.get_db_path())),
-        # 数据库可能位于项目外（如 ../seju/all_data.db），审计报告仍写在项目根目录
+        # 数据库可能位于项目外（如 ../seju/all_data.db），审计报告仍写在项目根目录。
+        # 不直接暴露数据库所在目录，避免把主库同级的所有文件都纳入产物清单。
         PROJECT_ROOT,
         _export_dir(),
         os.path.join(PROJECT_ROOT, "cache"),
-        os.path.join(PROJECT_ROOT, "temp_profiles"),
     ]
     unique: List[str] = []
     seen = set()
@@ -84,7 +83,7 @@ def _kind_for(path: str) -> str:
 
 def _is_allowed_artifact_name(path: str) -> bool:
     name = os.path.basename(path).lower()
-    if ".bak" in name:
+    if name.endswith(".bak") or ".bak_" in name:
         return True
     return os.path.splitext(name)[1] in _ALLOWED_EXT
 
@@ -101,6 +100,8 @@ def list_artifacts(limit: int = MAX_ITEMS) -> List[Dict[str, Any]]:
         for pattern in _SUFFIXES:
             for path in glob.glob(os.path.join(root, pattern)):
                 if not os.path.isfile(path):
+                    continue
+                if not _is_allowed_artifact_name(path):
                     continue
                 try:
                     stat = os.stat(path)

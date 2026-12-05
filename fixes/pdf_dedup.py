@@ -484,7 +484,49 @@ def execute_dedup_plans(
     if sync_db and os.path.exists(db_path):
         backup_db(db_path, prefix_tag="pdf_dedup")
 
-    # 2. 物理文件删除或隔离
+    # 2. 数据库引用自动重定向纠偏：必须先改库再删文件，
+    # 否则删除后数据库更新失败会产生指向已删除文件的死链。
+    if sync_db and os.path.exists(db_path) and global_redirect_map:
+        print("[*] 正在同步纠偏数据库中的 pdf_path 引用...")
+        conn = get_connection(db_path)
+        cursor = conn.cursor()
+
+        updated_records = 0
+        # 批量更新数据库引用（同时兼容绝对路径、相对路径与斜杠差异）
+        cursor.execute("SELECT id, pdf_path FROM resources WHERE pdf_path IS NOT NULL AND pdf_path != ''")
+        path_rows = cursor.fetchall()
+
+        # 先把数据库路径按 to_relative_path 归一化建立索引，再按重定向键直接查表。
+        # 原实现是「每个重定向键都遍历整张表」，在 20 万级记录 + 上千个重复文件时
+        # 复杂度会变成 O(重定向数 × 记录数)，单个去重任务要跑数小时。
+        ids_by_rel = defaultdict(list)
+        for rid, p_val in path_rows:
+            # Windows 路径大小写不敏感，数据库里记录的大小写可能与磁盘扫描结果不同，
+            # 统一转小写后再匹配，避免重定向漏改并留下断链。
+            ids_by_rel[to_relative_path(p_val).replace("\\", "/").lower()].append(rid)
+
+        for old_rel, new_rel in global_redirect_map.items():
+            target_ids = ids_by_rel.pop(old_rel.replace("\\", "/").lower(), None)
+            if not target_ids:
+                continue
+            for start in range(0, len(target_ids), 500):
+                chunk = target_ids[start:start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                cursor.execute(
+                    f"UPDATE resources SET pdf_path = ? WHERE id IN ({placeholders})",
+                    [new_rel, *chunk],
+                )
+                updated_records += cursor.rowcount
+
+        conn.commit()
+        stats["db_records_redirected"] = updated_records
+        print(f"[+] 数据库引用纠偏完成: 成功重定向了 {updated_records} 条记录的 pdf_path！")
+
+        # 压缩数据库
+        vacuum_db(conn)
+        conn.close()
+
+    # 3. 物理文件删除或隔离
     if trash_dir:
         os.makedirs(trash_dir, exist_ok=True)
         print(f"[*] 启用了隔离回收站，多余文件将被移动至: {trash_dir}")
@@ -524,45 +566,6 @@ def execute_dedup_plans(
     stats["bytes_reclaimed"] = reclaimed_bytes
     stats["errors"] = err_count
     print(f"[+] 物理文件清理完成: 成功处理 {deleted_count} 个文件，释放空间 {format_size(reclaimed_bytes)} (失败 {err_count} 个)。")
-
-    # 3. 数据库引用自动重定向纠偏
-    if sync_db and os.path.exists(db_path) and global_redirect_map:
-        print("[*] 正在同步纠偏数据库中的 pdf_path 引用...")
-        conn = get_connection(db_path)
-        cursor = conn.cursor()
-
-        updated_records = 0
-        # 批量更新数据库引用（同时兼容绝对路径、相对路径与斜杠差异）
-        cursor.execute("SELECT id, pdf_path FROM resources WHERE pdf_path IS NOT NULL AND pdf_path != ''")
-        path_rows = cursor.fetchall()
-
-        # 先把数据库路径按 to_relative_path 归一化建立索引，再按重定向键直接查表。
-        # 原实现是「每个重定向键都遍历整张表」，在 20 万级记录 + 上千个重复文件时
-        # 复杂度会变成 O(重定向数 × 记录数)，单个去重任务要跑数小时。
-        ids_by_rel = defaultdict(list)
-        for rid, p_val in path_rows:
-            ids_by_rel[to_relative_path(p_val)].append(rid)
-
-        for old_rel, new_rel in global_redirect_map.items():
-            target_ids = ids_by_rel.pop(old_rel.replace("\\", "/"), None)
-            if not target_ids:
-                continue
-            for start in range(0, len(target_ids), 500):
-                chunk = target_ids[start:start + 500]
-                placeholders = ",".join("?" for _ in chunk)
-                cursor.execute(
-                    f"UPDATE resources SET pdf_path = ? WHERE id IN ({placeholders})",
-                    [new_rel, *chunk],
-                )
-                updated_records += cursor.rowcount
-
-        conn.commit()
-        stats["db_records_redirected"] = updated_records
-        print(f"[+] 数据库引用纠偏完成: 成功重定向了 {updated_records} 条记录的 pdf_path！")
-
-        # 压缩数据库
-        vacuum_db(conn)
-        conn.close()
 
     print("\n" + "=" * 60)
     print("                     去重执行结果汇总")

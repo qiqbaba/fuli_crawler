@@ -134,8 +134,10 @@ class SupabaseCrawlStateService:
         try:
             self.client.table("crawl_state").upsert(record, on_conflict="source,class_name").execute()
         except Exception as e:
-            # 可能是表不存在，尝试自动创建
-            if "relation \"crawl_state\" does not exist" in str(e):
+            # 可能是表不存在，尝试自动创建。PostgREST 的真实报错通常带 public. 前缀
+            # （relation "public.crawl_state" does not exist），不能只用固定字符串匹配。
+            error_text = str(e)
+            if "crawl_state" in error_text and "does not exist" in error_text:
                 logger.info("crawl_state 表不存在，正在尝试自动创建...")
                 self._ensure_crawl_state_table()
                 # 重试一次

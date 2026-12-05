@@ -23,10 +23,11 @@ def _extract_video_photo_count(text, filter_small_p_without_v=False):
     valid_v = [f"{v}V" for v in v_matches]
 
     valid_p = []
+    bad_resolutions = {240, 360, 480, 540, 576, 720, 1080, 1440, 2160, 3840}
     for p in p_matches:
         p_int = int(p)
-        # 排除常见的视频分辨率 1080P, 720P
-        if p_int in [1080, 720]:
+        # 排除常见的视频分辨率（720P/1080P/2160P 等），避免被当成图片数量
+        if p_int in bad_resolutions:
             continue
         # 单独的小数字 P (如 3P, 4P) 通常代表玩法而不是图片张数
         if filter_small_p_without_v and p_int <= 5 and not v_matches:
@@ -168,7 +169,7 @@ def parse_pikpak_link(resource_link):
     """
     if not resource_link:
         return None
-    match = re.search(r'(https?://[a-zA-Z0-9][-a-zA-Z0-9]{0,62}(?:\.[a-zA-Z0-9][-a-zA-Z0-9]{0,62})*pikpak\.[a-zA-Z]{2,}(?:/[^\s]*)?)', resource_link)
+    match = re.search(r'(https?://(?:[a-zA-Z0-9-]+\.)*(?:my)?pikpak\.[a-zA-Z]{2,}(?:/[^\s]*)?)', resource_link)
     if match:
         return match.group(1).strip()
     return None
@@ -185,5 +186,8 @@ def sanitize_filename(filename):
     filename = re.sub(r'[^\u0000-\uFFFF]', '', filename)
     # 移除特殊的不可见控制字符和变体选择器
     filename = re.sub(r'[\u200b-\u200d\ufe00-\ufe0f\ufeff]', '', filename)
-    return filename.strip()
+    filename = filename.strip(" .")
+    # Windows 单个文件名上限 255 字符；这里预留日期/来源/扩展名的空间，
+    # 避免超长标题触发 ENAMETOOLONG 导致 PDF 永久无法生成。
+    return filename[:120]
 

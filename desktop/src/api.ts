@@ -224,9 +224,11 @@ export interface JobState {
 async function fetchJson<T>(path: string, params?: object): Promise<T> {
   const search = new URLSearchParams()
   if (params) {
-    Object.entries(params as Record<string, unknown>).forEach(([key, value]) =>
-      search.set(key, String(value)),
-    )
+    Object.entries(params as Record<string, unknown>).forEach(([key, value]) => {
+      // undefined/null 不能序列化成字面量 "undefined"/"null" 发给后端
+      if (value === undefined || value === null) return
+      search.set(key, String(value))
+    })
   }
   const query = search.toString()
   const response = await fetch(query ? `${path}?${query}` : path)
@@ -253,9 +255,10 @@ async function postJson<T>(path: string, body: object): Promise<T> {
 async function deleteJson<T>(path: string, params?: object): Promise<T> {
   const search = new URLSearchParams()
   if (params) {
-    Object.entries(params as Record<string, unknown>).forEach(([key, value]) =>
-      search.set(key, String(value)),
-    )
+    Object.entries(params as Record<string, unknown>).forEach(([key, value]) => {
+      if (value === undefined || value === null) return
+      search.set(key, String(value))
+    })
   }
   const query = search.toString()
   const response = await fetch(query ? `${path}?${query}` : path, { method: 'DELETE' })

@@ -527,10 +527,20 @@ def classify_delete_candidates(delete_candidates, output_dir, extra_search_dirs=
 
     for obj in delete_candidates:
         relative_path = _strip_pdf_prefix(obj["key"])
+        expected_size = obj.get("size")
         found_local = False
         for sd in search_dirs:
             local_path = _safe_join(sd, relative_path)
-            if local_path and os.path.exists(local_path) and os.path.getsize(local_path) > 0:
+            if not local_path or not os.path.exists(local_path):
+                continue
+            try:
+                local_size = os.path.getsize(local_path)
+            except OSError:
+                continue
+            # 只有本地文件大小与云端对象完全一致才算有效副本；下载中断留下的
+            # 非空残缺文件不能作为从 R2 删除唯一完整副本的依据。
+            # 云端对象缺少 Size 时无法确认副本完整性，保守归入 local_missing。
+            if expected_size is not None and local_size == expected_size:
                 found_local = True
                 break
         if found_local:

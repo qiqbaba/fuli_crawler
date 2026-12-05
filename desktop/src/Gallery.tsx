@@ -109,6 +109,7 @@ function pageUrl(rawPath: string, page: number): string {
 function PdfPreview({ path }: { path: string }) {
   const [pageCount, setPageCount] = useState(1)
   const [ended, setEnded] = useState(false)
+  const [retries, setRetries] = useState<Record<number, number>>({})
   const scrollRef = useRef<HTMLDivElement>(null)
 
   const handleScroll = () => {
@@ -121,6 +122,24 @@ function PdfPreview({ path }: { path: string }) {
       return
     }
     setPageCount((current) => current + 1)
+  }
+
+  const handleImageError = (index: number) => {
+    if (index === 0) {
+      setPageCount(0)
+      return
+    }
+    const attempt = retries[index] ?? 0
+    // 先对偶发的渲染/网络错误重试一次，避免一次抖动把预览永久截断
+    if (attempt < 1) {
+      setRetries((current) => ({ ...current, [index]: attempt + 1 }))
+      return
+    }
+    // 只有新追加的末页 404（或重试仍失败）才视为文档结束
+    if (index === pageCount - 1) {
+      setPageCount((current) => Math.min(current, index))
+      setEnded(true)
+    }
   }
 
   if (pageCount === 0) {
@@ -140,20 +159,11 @@ function PdfPreview({ path }: { path: string }) {
     <div className="card-preview" ref={scrollRef} onScroll={handleScroll}>
       {Array.from({ length: pageCount }, (_, index) => (
         <img
-          key={index}
-          src={pageUrl(path, index)}
+          key={`${index}-${retries[index] ?? 0}`}
+          src={`${pageUrl(path, index)}${retries[index] ? `&retry=${retries[index]}` : ''}`}
           alt={`PDF 第 ${index + 1} 页`}
           loading={index === 0 ? 'eager' : 'lazy'}
-          onError={() => {
-            if (index === 0) {
-              setPageCount(0)
-              return
-            }
-            // 404 表示已到文档末尾；其它渲染错误也停止继续请求，避免一路请求到上限。
-            // 同时移除加载失败的页图，避免预览区底部残留破图占位。
-            setPageCount((current) => Math.min(current, index))
-            setEnded(true)
-          }}
+          onError={() => handleImageError(index)}
         />
       ))}
       {!ended && <div className="preview-hint">继续下滑加载更多页</div>}
@@ -519,6 +529,12 @@ export default function Gallery() {
     mutationFn: (item: RecordItem) => api.deleteRecord(item.id, item.pdf_path),
     onSuccess: (result) => {
       setConfirmId(null)
+      if (!result.ok) {
+        // 后端对「记录已不存在 / 孤儿已失效」等逻辑失败返回 200+ok:false，
+        // 不能把它当成功处理，否则用户会误以为文件已删除。
+        setToast(result.message || '删除失败')
+        return
+      }
       setToast(result.message || `#${result.record_id} 已删除`)
       invalidateRecords()
     },
@@ -554,7 +570,13 @@ export default function Gallery() {
 
   useEffect(() => {
     setPage(1)
+    // 换页/改筛选后旧的删除确认已失去上下文，必须清掉，避免残留确认框
+    setConfirmId(null)
   }, [debouncedKeyword, source, category, pdfFilter, fixFilter, sortBy, pageSize])
+
+  useEffect(() => {
+    setConfirmId(null)
+  }, [page])
 
   useEffect(() => {
     setJump(String(page))

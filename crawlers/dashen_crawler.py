@@ -244,13 +244,13 @@ class DashenCrawler(DecryptSiteBaseCrawler):
 
             # 2. 兜底使用 Playwright
             if not detail_html:
+                page = None
                 try:
                     _, _, context = self._get_thread_resources()
                     page = context.new_page()
                     page.goto(url, timeout=30000, wait_until="domcontentloaded")
                     time.sleep(random.uniform(2.0, 4.0))
                     html = page.content()
-                    page.close()
                     if self._is_valid_detail_page(html):
                         detail_html = html
                         break
@@ -265,6 +265,14 @@ class DashenCrawler(DecryptSiteBaseCrawler):
                             redirect_content = html
                 except Exception as e:
                     self.log.error("[-] Playwright 兜底抓取详情页异常 (%s): %s", url, e)
+                finally:
+                    # goto/content 异常时也必须关闭页面，否则单条记录会在
+                    # 域名重试循环中持续泄漏 page 直到线程结束。
+                    if page is not None:
+                        try:
+                            page.close()
+                        except Exception:
+                            pass
 
             if detail_html:
                 break

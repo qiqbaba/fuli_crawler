@@ -187,7 +187,7 @@ export default function App() {
             className="tab-host"
             style={{ display: tab === 'maintenance' || tab === 'sync' ? 'flex' : 'none' }}
           >
-            <JobsPanel group={tab === 'sync' ? 'sync' : 'maintenance'} />
+            <JobsPanel key={tab === 'sync' ? 'sync' : 'maintenance'} group={tab === 'sync' ? 'sync' : 'maintenance'} />
           </div>
         </div>
       </main>

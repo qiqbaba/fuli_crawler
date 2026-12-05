@@ -4,13 +4,14 @@ from datetime import datetime, timedelta
 from dateutil.relativedelta import relativedelta
 
 def _safe_date(year, month, day):
-    """校验年月日是否合法，非法时自动修正（day 超出该月范围时取最大值，月份非法时返回 None）"""
+    """校验年月日是否合法，非法时返回 None"""
     if not (1 <= month <= 12):
         return None
     try:
         max_day = calendar.monthrange(year, month)[1]
-        safe_day = max(1, min(day, max_day))
-        return f"{year}-{str(month).zfill(2)}-{str(safe_day).zfill(2)}"
+        if not (1 <= day <= max_day):
+            return None
+        return f"{year}-{str(month).zfill(2)}-{str(day).zfill(2)}"
     except Exception:
         return None
 

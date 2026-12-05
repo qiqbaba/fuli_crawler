@@ -399,7 +399,17 @@ def upgrade_single_database(db_path: str, is_run: bool = True) -> bool:
                 )
             """)
 
-            select_parts = [col if col in current_columns else "NULL" for col in target_columns]
+            # 目标表 title/resource_link 为 NOT NULL，历史 NULL 值必须先归一成空串，
+            # 否则整次迁移会因约束失败而回滚。
+            not_null_defaults = {"title": "''", "resource_link": "''"}
+            select_parts = []
+            for col in target_columns:
+                if col not in current_columns:
+                    select_parts.append(not_null_defaults.get(col, "NULL"))
+                elif col in not_null_defaults:
+                    select_parts.append(f"COALESCE({col}, '')")
+                else:
+                    select_parts.append(col)
             copy_sql = f"INSERT INTO resources_new ({', '.join(target_columns)}) SELECT {', '.join(select_parts)} FROM resources"
             cursor.execute(copy_sql)
             cursor.execute("DROP TABLE resources")
@@ -409,6 +419,12 @@ def upgrade_single_database(db_path: str, is_run: bool = True) -> bool:
             print_success("成功迁移表结构并对齐目标字段！")
         else:
             print_step("数据库表结构已是最新，无需迁移结构。")
+            if is_run:
+                try:
+                    cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_resource_url ON resources(url)")
+                    conn.commit()
+                except sqlite3.IntegrityError:
+                    print_warning("resources.url 存在重复值，已跳过唯一索引创建")
 
     except Exception as e:
         try:

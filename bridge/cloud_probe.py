@@ -245,16 +245,22 @@ def _supabase_usage() -> Dict[str, Any]:
 
         counter: Counter = Counter()
         page_size = 1000
+        max_scan_rows = 200_000
+        scanned_rows = 0
+        sources_truncated = False
         # 分页必须带稳定排序，否则 PostgREST 可能跨页重复/漏行
-        for offset in range(0, 20_000, page_size):
+        while scanned_rows < max_scan_rows:
             batch = table.select("source").order("id").range(
-                offset, offset + page_size - 1
+                scanned_rows, scanned_rows + page_size - 1
             ).execute().data or []
             for row in batch:
                 if row.get("source"):
                     counter[str(row["source"])] += 1
+            scanned_rows += len(batch)
             if len(batch) < page_size:
                 break
+        else:
+            sources_truncated = True
 
         size_bytes = record_count * 600
         size_text = ""
@@ -280,6 +286,7 @@ def _supabase_usage() -> Dict[str, Any]:
             "size_rpc": size_text,
             "size_estimated": not bool(size_text),
             "sources": [{"source": name, "count": count} for name, count in counter.most_common()],
+            "sources_truncated": sources_truncated,
             "quota_mb": 500,
         }
     except Exception as exc:

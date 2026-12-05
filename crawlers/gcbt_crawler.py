@@ -204,7 +204,7 @@ class GcbtCrawler(PlaywrightBaseCrawler):
         pdf_path = ''
         if (self.skip_fanhao and has_fanhao(title)) or (self.skip_japanese and is_japanese(title)):
             self.log.info("[%s] 详情页标题命中番号/日语过滤，跳过 PDF 生成: %s", idx, title[:40])
-        elif not self.is_test and article:
+        elif not self.is_test and (article or download_links):
             pdf_path = self.retry_generate_pdf(sub_url, pub_time, title, no_proxy_last=True)
             
         # 7. 调用通用清洗逻辑

@@ -70,7 +70,14 @@ def ensure_dynamodb_table(client=None, table_name=TABLE_NAME, key_name="url"):
     from botocore.exceptions import ClientError
     client = client or get_dynamodb_client()
     try:
-        existing_tables = client.list_tables()["TableNames"]
+        # list_tables 单次最多返回 100 张表，必须翻页判断，否则账号表多时
+        # 会把已存在的表误判为不存在并反复尝试创建。
+        paginator = client.get_paginator("list_tables")
+        existing_tables = {
+            name
+            for page in paginator.paginate()
+            for name in page.get("TableNames", [])
+        }
         if table_name in existing_tables:
             return
         print(f"[*] 表 {table_name} 不存在，正在创建 (25 RCU / 25 WCU)...")

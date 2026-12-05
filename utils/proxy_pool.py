@@ -14,7 +14,7 @@ from typing import List, Dict, Optional
 
 # 本地导入
 from utils.proxy_fetcher import ProxyFetcher
-from utils.proxy_verifier import ProxyVerifier
+from utils.proxy_verifier import ProxyVerifier, PROXY_STATE_LOCK
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -212,7 +212,10 @@ class ProxyPool:
                 # 但不应在进程重启后被重新当成可用代理，否则熔断形同虚设。
                 circuit_open = (p.get("fail_count") or 0) >= 2 or (p.get("score") or 0.0) <= -3.0
                 if p["last_verified"] and p["last_verified"] > 0 and not circuit_open:
-                    self._working_proxies.append(p.copy())
+                    # 必须与 _proxies 共享同一个 dict：report_success/report_failure
+                    # 更新的是 _proxies 中的对象，浅拷贝会导致 valid_sources 与评分
+                    # 在 working 列表中永远不同步，按 source 分配代理失效。
+                    self._working_proxies.append(p)
 
             conn.close()
             logger.info("从缓存加载了 %s 个已验证可用的代理 (总候选代理 %s 个)", len(self._working_proxies), len(self._proxies))
@@ -255,6 +258,12 @@ class ProxyPool:
         保存所有代理（已验证 + 未验证），通过 last_verified 字段区分。
         """
         conn = None
+        # 在锁内取快照，避免落盘过程中其它线程正在替换/排序共享列表造成撕裂读取
+        with self._lock:
+            proxies_snapshot = [dict(p) for p in self._proxies]
+            working_set = {(w["protocol"], w["address"]) for w in self._working_proxies}
+            last_fetch_time = self._last_fetch_time
+            last_verify_time = self._last_verify_time
         try:
             conn = sqlite3.connect(_PROXY_CACHE_DB, timeout=10)
             cursor = conn.cursor()
@@ -265,18 +274,15 @@ class ProxyPool:
             # 写入元数据（始终更新）
             cursor.execute(
                 "INSERT OR REPLACE INTO cache_meta (key, value) VALUES (?, ?)",
-                ("last_fetch_time", str(int(self._last_fetch_time)))
+                ("last_fetch_time", str(int(last_fetch_time)))
             )
             cursor.execute(
                 "INSERT OR REPLACE INTO cache_meta (key, value) VALUES (?, ?)",
-                ("last_verify_time", str(int(self._last_verify_time)))
+                ("last_verify_time", str(int(last_verify_time)))
             )
 
-            # 构建已验证代理的快速查找集合
-            working_set = {(w["protocol"], w["address"]) for w in self._working_proxies}
-
             # 使用 UPSERT 增量更新所有代理，不清除未验证的代理
-            for p in self._proxies:
+            for p in proxies_snapshot:
                 old_last_verified = p.get("last_verified", 0.0)
                 if (p["protocol"], p["address"]) in working_set:
                     # 如果在本次验证的可用列表中，使用最新的验证时间
@@ -372,8 +378,8 @@ class ProxyPool:
         """
         now = time.time()
         
-        # 如果缓存代理数量已经足够（>= 500 个），且未超过缓存时间，则跳过抓取
-        if not force and (now - self._last_fetch_time) < self.cache_ttl and len(self._proxies) >= 500:
+        # 如果缓存代理数量已经足够，且未超过缓存时间，则跳过抓取
+        if not force and (now - self._last_fetch_time) < self.cache_ttl and len(self._proxies) >= max(500, min_count):
             logger.info("使用缓存的代理列表（%s 个）", len(self._proxies))
             return len(self._proxies)
         
@@ -588,7 +594,20 @@ class ProxyPool:
                     now_ts = time.time()
                     for p in working:
                         p["last_verified"] = now_ts
-                    self._working_proxies = working
+                    if source:
+                        # 针对单一 source 的补给验证只应替换该 source 的可用
+                        # 代理，不能把其他爬虫已验证可用的代理整体清空。
+                        working_keys = {
+                            (p.get("protocol"), p.get("address")) for p in working
+                        }
+                        kept = [
+                            w for w in self._working_proxies
+                            if (w.get("protocol"), w.get("address")) not in working_keys
+                            and source not in (w.get("valid_sources") or set())
+                        ]
+                        self._working_proxies = kept + working
+                    else:
+                        self._working_proxies = working
                     self._last_verify_time = now_ts
                 self._save_cache()
                 return len(working)
@@ -601,7 +620,7 @@ class ProxyPool:
         若当前可用代理数少于 threshold，或者针对特定爬虫源的可用代理较少，同步补给代理
         """
         with self._lock:
-            if not self._should_replenish(source):
+            if not self._should_replenish(source, threshold):
                 return
             if self._is_replenishing:
                 # 已有其他线程在补充中，等待其完成后返回
@@ -632,7 +651,7 @@ class ProxyPool:
 
             # 如果复用已有代理池验证后，可用代理依然低于阈值，则重新抓取网络代理源
             with self._lock:
-                still_need = self._should_replenish(source)
+                still_need = self._should_replenish(source, threshold)
 
             if still_need or not has_enough_candidates:
                 logger.info("针对爬虫源 %s 的可用代理依然不足，正在重新同步抓取代理源...", source or "global")
@@ -646,13 +665,13 @@ class ProxyPool:
             with self._lock:
                 self._is_replenishing = False
 
-    def _should_replenish(self, source: Optional[str] = None) -> bool:
+    def _should_replenish(self, source: Optional[str] = None, threshold: int = 100) -> bool:
         """在锁内快速判断是否需要触发补给（不执行实际补给）"""
         if self._is_replenishing or self._is_verifying:
             return False
             
-        # 1. 如果总的可用代理少于 100，肯定要补给
-        if len(self._working_proxies) < 100:
+        # 1. 如果总的可用代理少于调用方要求的阈值，需要补给
+        if len(self._working_proxies) < threshold:
             return True
             
         # 2. 如果指定了 source，并且针对该 source 的可用代理少于 30 个，也要补给
@@ -673,7 +692,7 @@ class ProxyPool:
         
         # 先快速检查是否需要触发补给（在锁外执行，避免阻塞其他线程）
         with self._lock:
-            need_replenish = self._should_replenish(source)
+            need_replenish = self._should_replenish(source, threshold=200)
         if need_replenish:
             self.check_and_replenish(threshold=200, target_count=1000, source=source)
 
@@ -754,7 +773,7 @@ class ProxyPool:
         """
         # 先快速检查是否需要触发补给
         with self._lock:
-            need_replenish = self._should_replenish(source)
+            need_replenish = self._should_replenish(source, threshold=200)
             if not self._working_proxies:
                 return None
                 
@@ -853,18 +872,22 @@ class ProxyPool:
 
             p = self._find_proxy_entry_in_lock(proxy_url)
             if p:
-                p["fail_count"] = p.get("fail_count", 0) + 1
-                p["score"] = p.get("score", 0.0) - 2.5
+                with PROXY_STATE_LOCK:
+                    p["fail_count"] = p.get("fail_count", 0) + 1
+                    p["score"] = p.get("score", 0.0) - 2.5
 
-                # 移除此 source 的有效状态
-                if source and isinstance(p.get("valid_sources"), set):
-                    p["valid_sources"].discard(source)
+                    # 移除此 source 的有效状态
+                    if source and isinstance(p.get("valid_sources"), set):
+                        p["valid_sources"].discard(source)
 
                 # 失败 2 次以上或扣分低于 -3.0，立即从 working_proxies 中剔除熔断。
                 # _working_proxies 里的元素可能是 _load_cache 生成的浅拷贝，且上面刚把
                 # fail_count / score 改成新值，用 dict 相等（p in list）永远匹配不到，
                 # 坏代理会一直留在可用池里被反复分配。这里改为按 (protocol, address) 剔除。
-                if p.get("fail_count", 0) >= 2 or p.get("score", 0.0) <= -3.0:
+                with PROXY_STATE_LOCK:
+                    fail_count = p.get("fail_count", 0)
+                    score = p.get("score", 0.0)
+                if fail_count >= 2 or score <= -3.0:
                     proxy_key = (p.get("protocol"), p.get("address"))
                     self._working_proxies = [
                         w for w in self._working_proxies
@@ -888,12 +911,13 @@ class ProxyPool:
         with self._lock:
             p = self._find_proxy_entry_in_lock(proxy_url)
             if p:
-                p["success_count"] = p.get("success_count", 0) + 1
-                p["score"] = min(10.0, p.get("score", 0.0) + 1.0)
-                if source:
-                    if "valid_sources" not in p or not isinstance(p["valid_sources"], set):
-                        p["valid_sources"] = set()
-                    p["valid_sources"].add(source)
+                with PROXY_STATE_LOCK:
+                    p["success_count"] = p.get("success_count", 0) + 1
+                    p["score"] = min(10.0, p.get("score", 0.0) + 1.0)
+                    if source:
+                        if "valid_sources" not in p or not isinstance(p["valid_sources"], set):
+                            p["valid_sources"] = set()
+                        p["valid_sources"].add(source)
 
         self._save_cache_delayed()
 

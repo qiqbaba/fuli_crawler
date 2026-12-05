@@ -93,12 +93,12 @@ class Job:
                 data["logs"] = list(self.logs)
             logs_snapshot = list(self.logs)
             status = self.status
-
-        # 任务结束后一次性抽取指标，避免前端反复解析日志
-        if status in TERMINAL_STATUSES:
-            if self.metrics is None:
-                self.metrics = extract_metrics(logs_snapshot)
-            data["metrics"] = self.metrics
+            # 任务结束后一次性抽取指标，避免前端反复解析日志。
+            # 必须在锁内完成惰性赋值，否则 SSE/list_jobs 并发调用会重复抽取。
+            if status in TERMINAL_STATUSES:
+                if self.metrics is None:
+                    self.metrics = extract_metrics(logs_snapshot)
+                data["metrics"] = self.metrics
         return data
 
 
@@ -233,13 +233,18 @@ def _execute(job: Job) -> None:
         code = proc.poll() if proc.poll() is not None else -1
     finally:
         with job.lock:
-            cancelled = job.status == "cancelling"
+            # 进程已成功退出（code==0）时即便用户点了取消也不应标记为 cancelled；
+            # 这通常只是任务刚结束、_execute 尚未写终态时的收尾竞态。
+            cancelled = job.status == "cancelling" and code != 0
+        label = "已取消" if cancelled else ("完成" if code == 0 else "失败")
+        # 先追加结束日志，再写入终态：SSE 观察到终态时会立即断开，
+        # 反过来写会让最后一行完成摘要偶发丢失。
+        job.append(f"[任务结束] {label}，退出码 {code}")
+        with job.lock:
             job.status = "cancelled" if cancelled else ("succeeded" if code == 0 else "failed")
             job.exit_code = code
             job.finished_at = time.time()
             job.proc = None
-        label = "已取消" if cancelled else ("完成" if code == 0 else "失败")
-        job.append(f"[任务结束] {label}，退出码 {code}")
         # 仅本地维护类任务可能增删了 PDF / 数据库记录，丢弃文件扫描缓存
         if job.tool_id in _LOCAL_MUTATING_TOOLS:
             try:
@@ -256,6 +261,9 @@ def cancel_job(job_id: str) -> Optional[Job]:
         return None
     with job.lock:
         if job.status in TERMINAL_STATUSES:
+            return job
+        # 进程已退出但终态尚未写入时，不要把任务改成 cancelling
+        if job.proc is not None and job.proc.poll() is not None:
             return job
         job.status = "cancelling"
         proc = job.proc

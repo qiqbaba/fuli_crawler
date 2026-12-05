@@ -94,7 +94,8 @@ class SejuCrawler(PlaywrightBaseCrawler):
             # 检测并等待 Cloudflare 盾通过
             bypassed = self._wait_for_cloudflare_bypass(page)
             if not bypassed:
-                self.log.warning("[!] Cloudflare 解盾超时，列表页 %s 内容可能不完整", list_url)
+                self.log.warning("[!] Cloudflare 解盾超时，放弃本次列表页抓取: %s", list_url)
+                return None
             
             time.sleep(random.uniform(2, 4))
             return page.content()
@@ -175,7 +176,14 @@ class SejuCrawler(PlaywrightBaseCrawler):
                 # 检测并等待 Cloudflare 盾通过
                 bypassed = self._wait_for_cloudflare_bypass(sub_page)
                 if not bypassed:
-                    self.log.warning("[!] Cloudflare 解盾超时，子页面 %s 内容可能不完整", sub_url)
+                    self.log.warning("[!] Cloudflare 解盾超时，丢弃本次子页面内容并重试: %s", sub_url)
+                    try:
+                        if sub_page and hasattr(sub_page, 'is_closed') and not sub_page.is_closed():
+                            sub_page.close()
+                    except Exception:
+                        pass
+                    sub_page = None
+                    continue
                 
                 try:
                     sub_page.wait_for_load_state("load", timeout=15000)

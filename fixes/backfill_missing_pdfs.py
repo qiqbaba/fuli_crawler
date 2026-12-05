@@ -75,8 +75,9 @@ class PDFBackfiller:
                     break
                 current_limit = min(page_size, remaining_needed)
 
+            # pdf_path 为空字符串或 NULL 都属于缺失；只查 '' 会永久漏掉历史 NULL 记录
             query = self.db.client.table('resources').select('id,title,url,publish_time,source,created_at')\
-                .eq('pdf_path', '')\
+                .or_('pdf_path.is.null,pdf_path.eq.')\
                 .order('created_at', desc=True)\
                 .order('id', desc=True)
 
@@ -221,7 +222,8 @@ class PDFBackfiller:
                 self.failed += 1
             return False
 
-        config_item = CONFIG_MAP.get(source, PDFRenderConfig())
+        # dict.get 的默认值会被急切求值，导致每条记录都无谓构造一次 PDFRenderConfig
+        config_item = CONFIG_MAP.get(source) or PDFRenderConfig()
         success = False
 
         r2_path = self._generate_pdf_with_retry(

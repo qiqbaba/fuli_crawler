@@ -26,11 +26,12 @@ from datetime import datetime
 import sys
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import get_db_path
+from fixes.db_utils import get_export_dir
 
 # 源数据库路径
 SRC_DB = get_db_path()
-# 目标数据库路径（D 盘根目录）
-DST_DB = r"D:\urls_only.db"
+# 目标数据库路径：优先使用统一导出目录（D 盘存在时为 D:\），无 D 盘时自动回退
+DST_DB = os.environ.get("URLS_EXPORT_PATH") or os.path.join(get_export_dir(), "urls_only.db")
 
 
 def export_urls():
@@ -40,6 +41,15 @@ def export_urls():
 
     print(f"[*] 源数据库: {SRC_DB}")
     print(f"[*] 目标数据库: {DST_DB}")
+
+    # 目标绝不能是主库本身，否则最后的 os.replace 会把主库替换成轻量导出库
+    try:
+        same_file = os.path.samefile(SRC_DB, DST_DB)
+    except OSError:
+        same_file = os.path.normcase(os.path.realpath(SRC_DB)) == os.path.normcase(os.path.realpath(DST_DB))
+    if same_file:
+        print("[-] 目标数据库与源数据库是同一文件，已拒绝导出")
+        return
 
     # 连接源数据库
     src_conn = sqlite3.connect(SRC_DB)
@@ -51,12 +61,17 @@ def export_urls():
     total = len(rows)
     print(f"[+] 共读取到 {total} 条 url 记录")
 
-    # 创建目标数据库
-    if os.path.exists(DST_DB):
-        os.remove(DST_DB)
-        print("[*] 已删除旧的目标数据库")
+    # 先写入临时库，成功后再原子替换，避免导出失败时丢失上一份可用数据
+    tmp_db = f"{DST_DB}.tmp.{os.getpid()}"
+    if os.path.exists(tmp_db):
+        try:
+            os.remove(tmp_db)
+        except OSError as exc:
+            print(f"[-] 无法清理残留临时文件: {exc}")
+            src_conn.close()
+            return
 
-    dst_conn = sqlite3.connect(DST_DB)
+    dst_conn = sqlite3.connect(tmp_db)
     dst_cursor = dst_conn.cursor()
 
     # 建表 - urls 表
@@ -117,6 +132,16 @@ def export_urls():
     dst_conn.commit()
     dst_conn.close()
     src_conn.close()
+
+    try:
+        os.replace(tmp_db, DST_DB)
+    except OSError as exc:
+        print(f"[-] 无法写入目标文件 {DST_DB}: {exc}")
+        try:
+            os.remove(tmp_db)
+        except OSError:
+            pass
+        return
 
     # 验证
     verify_conn = sqlite3.connect(DST_DB)

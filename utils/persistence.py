@@ -30,9 +30,10 @@ class SqlitePersistenceService:
         确保数据库表结构完整（静态方法，无需创建完整实例即可调用）
         """
         if cursor is None:
-            conn = sqlite3.connect(db_path)
-            cursor = conn.cursor()
-            close_after = True
+            # 自建连接必须保证异常时也关闭，否则 Windows 下会一直占用数据库文件。
+            import contextlib
+            with contextlib.closing(sqlite3.connect(db_path)) as owned_conn:
+                return SqlitePersistenceService.ensure_tables(db_path, owned_conn.cursor())
         else:
             conn = cursor.connection
             close_after = False
@@ -112,10 +113,10 @@ class SqlitePersistenceService:
                     size, resource_format, link_type, url, pdf_path, source
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
-                data.get('title'),
+                data.get('title') or '',
                 data.get('publish_time'),
                 data.get('category'),
-                data.get('resource_link'),
+                data.get('resource_link') or '',
                 data.get('pikpak_link'),
                 data.get('size'),
                 data.get('resource_format'),
@@ -138,10 +139,10 @@ class SqlitePersistenceService:
         
         params = [
             (
-                d.get('title'),
+                d.get('title') or '',
                 d.get('publish_time'),
                 d.get('category'),
-                d.get('resource_link'),
+                d.get('resource_link') or '',
                 d.get('pikpak_link'),
                 d.get('size'),
                 d.get('resource_format'),
@@ -203,10 +204,10 @@ class SupabasePersistenceService:
             None: 写入失败（网络/API 错误）
         """
         record = {
-            "title":           data.get("title"),
+            "title":           data.get("title") or '',
             "publish_time":    data.get("publish_time"),
             "category":        data.get("category"),
-            "resource_link":   data.get("resource_link"),
+            "resource_link":   data.get("resource_link") or '',
             "pikpak_link":     data.get("pikpak_link"),
             "size":            data.get("size"),
             "resource_format": data.get("resource_format"),
@@ -238,10 +239,10 @@ class SupabasePersistenceService:
             return 0, 0
         records = [
             {
-                "title":           d.get("title"),
+                "title":           d.get("title") or '',
                 "publish_time":    d.get("publish_time"),
                 "category":        d.get("category"),
-                "resource_link":   d.get("resource_link"),
+                "resource_link":   d.get("resource_link") or '',
                 "pikpak_link":     d.get("pikpak_link"),
                 "size":            d.get("size"),
                 "resource_format": d.get("resource_format"),

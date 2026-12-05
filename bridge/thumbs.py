@@ -28,7 +28,7 @@ def resolve_for_request(raw_path: str) -> Optional[str]:
     if not resolved:
         return None
     real = os.path.normcase(os.path.realpath(resolved))
-    if not real.endswith(".pdf"):
+    if not real.lower().endswith(".pdf"):
         return None
     for root in _ALLOWED_ROOTS:
         if real == root or real.startswith(root + os.sep):

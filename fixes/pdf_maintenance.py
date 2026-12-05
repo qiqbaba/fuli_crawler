@@ -109,6 +109,13 @@ PROGRESS_FILE = os.path.join(PROJECT_ROOT, "logs", "pdf_redownload_progress.json
 
 date_regex = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
+# PDF 文件名末尾的来源后缀白名单；Phase 1 / 孤儿关联和 Phase 2 必须使用同一份，
+# 否则文件名中的 _seju、_jingpin_toupai 等后缀会被误当成标题的一部分。
+KNOWN_SOURCES = {
+    "seju", "u3c3", "datang", "gcbt", "madou", "jingpin_toupai",
+    "taose", "dashen", "tanhua", "jingpin", "mianfei_guochan",
+}
+
 # ===================================================================
 # 站点配置与永久域名/镜像域名管理
 # ===================================================================
@@ -299,7 +306,7 @@ def render_pdf_page(page, url: str, file_path: str, source: str, min_size_kb: fl
     """使用 Playwright page 访问 url 并渲染 PDF 保存到 file_path。
     返回: (is_valid: bool, size_kb: float, status_msg: str, page_content: str)
     """
-    config = CONFIG_MAP.get(source, PDFRenderConfig())
+    config = CONFIG_MAP.get(source) or PDFRenderConfig()
     try:
         try:
             page.unroute("**/*")
@@ -591,31 +598,42 @@ def run_fix_names_and_paths(args):
     move_plans = []
 
     print("[*] 正在分析文件匹配关系...")
+    # 先为数据库已有的 pdf_path 建立 basename 索引：Unknown_Year 下的物理文件
+    # 即使标题与数据库 title 存在 sanitize 差异，也能通过 pdf_path 精确定位。
+    cursor.execute(
+        "SELECT id, publish_time, url, pdf_path FROM resources "
+        "WHERE pdf_path IS NOT NULL AND pdf_path != ''"
+    )
+    db_by_pdf_filename = defaultdict(list)
+    for row in cursor.fetchall():
+        db_pdf = (row[3] or "").replace('\\', '/')
+        if db_pdf:
+            db_by_pdf_filename[os.path.basename(db_pdf).lower()].append(row)
+
     for idx, filename in enumerate(files, 1):
         if not filename.startswith("Unknown_Date_"):
             if args.verbose:
                 print(f"[-] 跳过非 Unknown_Date 开头的文件: {filename}")
             continue
 
-        title_part = filename[len("Unknown_Date_"):-4]
-        if not title_part:
+        # 文件名由 PDFGenerator 生成为 Unknown_Date_{safe_title}_{source}[_N].pdf。
+        # 必须先剥离 _source 与计数后缀，再与 resources.title 比对，否则永远匹配不到。
+        _, parsed_title, parsed_source, parsed_counter = parse_pdf_filename(filename, KNOWN_SOURCES)
+        clean_title = (parsed_title or "").strip()
+        if not clean_title:
             if args.verbose:
                 print(f"[-] 跳过空标题文件: {filename}")
             stats["error"] += 1
             continue
 
-        clean_title = title_part
-        suffix = ""
-        cursor.execute("SELECT id, publish_time, url, pdf_path FROM resources WHERE title = ?", (clean_title,))
-        matched_rows = cursor.fetchall()
+        suffix = f"_{parsed_counter}" if parsed_counter is not None else ""
+        file_title_part = f"{clean_title}_{parsed_source}" if parsed_source else clean_title
 
+        # 优先按数据库 pdf_path 的文件名精确匹配（最可靠，且不受标题 sanitize 影响）
+        matched_rows = db_by_pdf_filename.get(filename.lower(), [])
         if not matched_rows:
-            match = re.search(r"_(?P<num>\d+)$", title_part)
-            if match:
-                suffix = match.group(0)
-                clean_title = title_part[: -len(suffix)]
-                cursor.execute("SELECT id, publish_time, url, pdf_path FROM resources WHERE title = ?", (clean_title,))
-                matched_rows = cursor.fetchall()
+            cursor.execute("SELECT id, publish_time, url, pdf_path FROM resources WHERE title = ?", (clean_title,))
+            matched_rows = cursor.fetchall()
 
         if not matched_rows:
             cursor.execute("SELECT id, publish_time, url, pdf_path, title FROM resources WHERE title LIKE ?", (f"%{clean_title}%",))
@@ -654,7 +672,7 @@ def run_fix_names_and_paths(args):
 
         matched_date = unique_dates[0]
         # 同标题可能命中多条记录，但当前磁盘文件只属于其中一条。
-        # 旧实现把匹配到的所有 ID 一起改成新路径，会让其它记录原有 PDF 变成孤儿。
+        # 无法确定归属时不得移动文件，否则数据库仍指向旧路径，形成死链。
         matched_ids = []
         for r in matched_rows:
             db_pdf = (r[3] or "").replace('\\', '/')
@@ -663,7 +681,9 @@ def run_fix_names_and_paths(args):
         if not matched_ids and len(matched_rows) == 1:
             matched_ids = [matched_rows[0][0]]
         if not matched_ids:
-            print(f"[WARN] 文件 {filename} 命中 {len(matched_rows)} 条同标题记录且无法确定归属，将不写回数据库")
+            print(f"[WARN] 文件 {filename} 命中 {len(matched_rows)} 条同标题记录且无法确定归属，跳过移动以避免数据库断链")
+            stats["error"] += 1
+            continue
 
         if matched_date == "Unknown_Date" or not matched_date:
             stats["still_unknown_date"] += 1
@@ -678,11 +698,12 @@ def run_fix_names_and_paths(args):
 
         stats["success"] += 1
         year = matched_date.split('-')[0]
-        new_filename = f"{matched_date}_{clean_title}{suffix}.pdf"
+        new_filename = f"{matched_date}_{file_title_part}{suffix}.pdf"
         src_path = os.path.join(unknown_year_dir, filename)
         dst_dir = os.path.join(pdf_base, year)
-        dst_path = os.path.join(dst_dir, new_filename)
-        move_plans.append((src_path, dst_path, matched_ids, new_filename, matched_date))
+        # 目标已存在时必须生成唯一文件名，避免 POSIX 下 os.rename 静默覆盖既有 PDF
+        dst_path = generate_unique_path(dst_dir, new_filename)
+        move_plans.append((src_path, dst_path, matched_ids, os.path.basename(dst_path), matched_date))
         if args.verbose:
             print(f"[PLAN] {filename} -> {year}/{new_filename} (ID: {matched_ids})")
 
@@ -706,6 +727,8 @@ def run_fix_names_and_paths(args):
             return
 
     if do_run:
+        if move_plans:
+            backup_db(db_path, prefix_tag="fix_names")
         print("[*] 开始执行物理移动和数据库更新...")
         success_moved = 0
         for src_path, dst_path, matched_ids, new_filename, matched_date in move_plans:
@@ -721,6 +744,9 @@ def run_fix_names_and_paths(args):
                     cursor.execute(
                         f"UPDATE resources SET pdf_path = ? WHERE id IN ({id_placeholders})",
                         [new_pdf_path] + matched_ids)
+                # 文件已移动后立即提交对应 DB 更新；否则中途失败会回滚全部
+                # UPDATE，留下大量「文件已改名、数据库仍指旧路径」的死链。
+                conn.commit()
                 success_moved += 1
             except Exception as e:
                 print(f"[-] 移动文件失败 {os.path.basename(src_path)}: {e}")
@@ -751,7 +777,7 @@ def run_fix_names_and_paths(args):
 
     # 建立数据库索引
     print("[*] 正在构建数据库索引...")
-    known_sources = {"seju", "u3c3", "datang", "gcbt", "madou", "jingpin_toupai", "taose", "dashen", "tanhua", "jingpin", "mianfei_guochan"}
+    known_sources = KNOWN_SOURCES
     cursor.execute("SELECT id, title, publish_time, pdf_path, url, source FROM resources")
     db_rows = cursor.fetchall()
 
@@ -843,8 +869,8 @@ def run_fix_names_and_paths(args):
                     name, ext = os.path.splitext(new_filename)
                     dst_path = os.path.join(target_dir, f"{name}_1{ext}")
 
-            # 只把 pdf_path 写回真正指向该文件的那条记录（按文件名匹配）；
-            # 无法唯一确定时宁可不动数据库，也不要把同标题的其它记录一起改写。
+            # 只把 pdf_path 写回真正指向该文件的那条记录（按文件名匹配）。
+            # 无法唯一确定时必须跳过移动：只挪文件不更新数据库会形成死链。
             matched_ids = []
             for r in matched_records:
                 db_pdf = (r.get("pdf_path") or "").replace("\\", "/")
@@ -853,7 +879,8 @@ def run_fix_names_and_paths(args):
             if not matched_ids and len(matched_records) == 1:
                 matched_ids = [matched_records[0]["id"]]
             if not matched_ids:
-                print(f"    [!] 命中 {len(matched_records)} 条同标题记录但无法确定归属，跳过数据库写回: {filename}")
+                print(f"    [!] 命中 {len(matched_records)} 条同标题记录但无法确定归属，跳过移动以避免数据库断链: {filename}")
+                continue
             rel_src = os.path.relpath(src_path, pdf_base)
             rel_dst = os.path.relpath(dst_path, pdf_base)
             print(f"  [PLAN] ID: {matched_ids} | pdf/{rel_src} -> pdf/{rel_dst}")
@@ -869,6 +896,8 @@ def run_fix_names_and_paths(args):
                             f"UPDATE resources SET pdf_path = ? WHERE id IN ({id_placeholders})",
                             [new_pdf_path] + matched_ids
                         )
+                        # 文件移动后立即提交，避免后续中断导致数据库仍指向旧路径
+                        conn.commit()
                     phase2_success += 1
                 except Exception as e:
                     print(f"    [-] 修复失败: {e}")
@@ -1089,7 +1118,14 @@ def run_redownload_small_pdfs(args):
                                         (f"%{old_domain}%",)
                                     )
                                     affected_rows = 0
+                                    old_domain_lower = old_domain.lower()
                                     for rid, old_url in cursor.fetchall():
+                                        # LIKE 只是粗筛，真正替换前必须确认 old_domain 是原 URL 的
+                                        # 主机名（或主机后缀），避免 query/path 中恰好包含该字符串
+                                        # 的其它站点记录被误改 netloc。
+                                        old_host = urlparse(old_url).netloc.split(':')[0].lower()
+                                        if not (old_host == old_domain_lower or old_host.endswith('.' + old_domain_lower)):
+                                            continue
                                         new_url = replace_domain_in_url(old_url, cand)
                                         if new_url != old_url:
                                             cursor.execute("UPDATE resources SET url = ? WHERE id = ?", (new_url, rid))
@@ -1098,10 +1134,12 @@ def run_redownload_small_pdfs(args):
                                     total_db_domain_updates += affected_rows
                                     print(f"  [+] 数据库已更新失效域名: 精确替换 {affected_rows} 条记录的域名 '{old_domain}' -> '{cand}'")
 
-                                    # 同步更新内存队列中后续记录的 URL
+                                    # 同步更新内存队列中后续记录的 URL（同样只处理主机名匹配）
                                     for rem in to_download[idx:]:
-                                        if rem.get("url") and old_domain in rem["url"]:
-                                            rem["url"] = replace_domain_in_url(rem["url"], cand)
+                                        rem_url = rem.get("url") or ""
+                                        rem_host = urlparse(rem_url).netloc.split(':')[0].lower() if rem_url else ""
+                                        if rem_url and (rem_host == old_domain_lower or rem_host.endswith('.' + old_domain_lower)):
+                                            rem["url"] = replace_domain_in_url(rem_url, cand)
 
                                 recovered = True
                                 success_count += 1
@@ -1211,7 +1249,7 @@ class MissingPDFDownloader:
         publish_time = record["publish_time"]
         source = record["source"]
 
-        config = CONFIG_MAP.get(source, PDFRenderConfig())
+        config = CONFIG_MAP.get(source) or PDFRenderConfig()
         
         item_status = ""
         generated_path = None
@@ -1357,9 +1395,12 @@ def run_rebuild(args):
         print(f"[-] 错误: 数据库文件不存在: {db_path}")
         sys.exit(1)
     if not os.path.exists(base_dir):
-        print(f"[*] 创建 PDF 根目录: {base_dir}")
         if do_run:
-            os.makedirs(base_dir, exist_ok=True)
+            # 目录不存在通常意味着外置盘未挂载或 PDF_BASE_DIR 配置错误。
+            # 此时继续会把整库记录判为缺失并触发全量重下载，必须直接拒绝。
+            print(f"[-] PDF 根目录不存在: {base_dir}，疑似磁盘未挂载或配置错误，已拒绝执行 rebuild。")
+            return
+        print(f"[*] PDF 根目录不存在（预览模式继续）: {base_dir}")
 
     print("[*] 正在扫描 PDF 物理文件...")
     phys_files = set()
@@ -1402,6 +1443,18 @@ def run_rebuild(args):
     print(f"[*] 需要转换为相对路径（且物理文件已存在）的记录数: {len(needs_update_to_relative)}")
     print(f"[*] 真正物理缺失（本地无文件）的记录数: {len(missing_records)}")
     print("=" * 60)
+
+    # 全部记录都被判定缺失，几乎必然是 PDF 根目录未挂载/配置错误。
+    # 与 clean-missing 的保护一致，正式执行时必须拒绝，避免全量重复下载。
+    if (
+        do_run
+        and not getattr(args, "skip_download", False)
+        and len(rows) >= 20
+        and len(missing_records) == len(rows)
+    ):
+        print("[-] 全部 PDF 记录均被判定为物理缺失，疑似 PDF 根目录未挂载或配置错误，已拒绝执行。")
+        conn.close()
+        return
 
     # --- 路径相对化 ---
     if needs_update_to_relative:
@@ -1515,6 +1568,7 @@ def _move_orphans_to_root(db_path, pdf_base, args):
     matched = []
     associated = []      # (filename, full_path, year_folder, record_id, title, pub_time)
     warn_conflict = []   # (filename, full_path, year_folder, record)
+    ambiguous = []       # (filename, full_path, year_folder, matched_count)
     truly_orphan = []    # (filename, full_path, year_folder)
     for rel_path, (full_path, filename, year_folder) in all_pdf_files.items():
         norm_rel = rel_path.replace('\\', '/').lower()
@@ -1545,7 +1599,14 @@ def _move_orphans_to_root(db_path, pdf_base, args):
             continue
 
         # 未通过路径/文件名匹配，尝试通过文件名中的资源名在数据库中搜索标题
-        fn_date, fn_title = parse_filename(filename)
+        _, fn_title = parse_filename(filename)
+        # PDFGenerator 会在标题后追加 _{source}；匹配数据库 title 前必须剥离，
+        # 否则 Unknown_Date_xxx_seju.pdf 这类文件永远无法自动关联。
+        if fn_title:
+            for src in sorted(KNOWN_SOURCES, key=len, reverse=True):
+                if fn_title.lower().endswith(f"_{src}"):
+                    fn_title = fn_title[:-len(src) - 1]
+                    break
         clean_title = clean_title_suffix(fn_title) if fn_title else ""
 
         matched_records = []
@@ -1554,8 +1615,7 @@ def _move_orphans_to_root(db_path, pdf_base, args):
         if not matched_records and fn_title and fn_title in db_by_title:
             matched_records = db_by_title[fn_title]
 
-        if matched_records:
-            # 取第一个匹配的记录
+        if len(matched_records) == 1:
             record = matched_records[0]
             r_id, r_title, r_publish_time, r_pdf_path, r_url = record
 
@@ -1565,6 +1625,11 @@ def _move_orphans_to_root(db_path, pdf_base, args):
                 warn_conflict.append((filename, full_path, year_folder, record))
                 print(f"[!] 警告: PDF '{filename}' 对应数据库记录(ID={r_id}, 标题='{r_title}') "
                       f"已存在 pdf_path='{r_pdf_path}'，可能为重复PDF")
+        elif len(matched_records) > 1:
+            # 同标题匹配到多条记录，无法确定归属：既不自动关联也不移动文件。
+            ambiguous.append((filename, full_path, year_folder, len(matched_records)))
+            print(f"[!] 警告: PDF '{filename}' 通过标题匹配到 {len(matched_records)} 条记录，"
+                  f"无法唯一确定归属，跳过自动关联与移动")
         else:
             truly_orphan.append((filename, full_path, year_folder))
 
@@ -1592,6 +1657,7 @@ def _move_orphans_to_root(db_path, pdf_base, args):
     print(f"  数据库有记录(保留): {len(matched)}")
     print(f"  通过标题自动关联: {len(associated)}")
     print(f"  标题匹配但已有pdf_path(需人工确认): {len(warn_conflict)}")
+    print(f"  标题匹配多条(跳过关联与移动): {len(ambiguous)}")
     print(f"  完全无匹配(多余): {len(truly_orphan)}")
     print("=" * 60)
 
@@ -1600,11 +1666,6 @@ def _move_orphans_to_root(db_path, pdf_base, args):
         {"type": "orphan", "filename": item[0], "path": item[1], "folder": item[2]}
         for item in truly_orphan
     ]
-
-    if not all_orphans:
-        print("[*] 未发现多余PDF文件。")
-        conn.close()
-        return
 
     # 列出标题匹配但已有 pdf_path 的警告文件
     if warn_conflict:
@@ -1615,12 +1676,24 @@ def _move_orphans_to_root(db_path, pdf_base, args):
             print(f"       数据库已有 pdf_path: {r_pdf_path}")
         print()
 
+    # 同标题多条匹配的文件无法确定归属，保留原位置供人工确认
+    if ambiguous:
+        print("\n[!] 以下PDF文件通过标题匹配到多条记录，无法确定归属，已跳过关联与移动:")
+        for fn, fp, yf, cnt in ambiguous:
+            print(f"  {yf}/{fn} (匹配 {cnt} 条记录)")
+        print()
+
     # 列出完全无匹配的多余文件
     if truly_orphan:
         print("[*] 以下为数据库中完全无对应记录的PDF文件（多余PDF）:")
         for i, (fn, fp, yf) in enumerate(truly_orphan, 1):
             print(f"  [{i}] {yf}/{fn}")
         print()
+
+    if not all_orphans:
+        print("[*] 未发现多余PDF文件。")
+        conn.close()
+        return
 
     # 6. 询问是否移动多余PDF（必须显式 --run，避免仅检查就改动物理文件）
     if not run_now:
@@ -1842,6 +1915,8 @@ def _restore_orphans_from_root(db_path, pdf_base, args):
                     f"UPDATE resources SET pdf_path = ? WHERE id IN ({placeholders})",
                     [new_rel] + restore_ids,
                 )
+                # 文件移动后立即提交，避免中途失败导致 DB 回滚成死链
+                conn.commit()
             print(f"  [+] 已移动: {filename} -> {year}/{os.path.basename(dst_path)}")
             moved_count += 1
         except Exception as e:
@@ -2160,6 +2235,11 @@ def run_clean_missing_records(args):
     rows = cursor.fetchall()
     print_step(f"数据库中待检查记录数: {len(rows)}")
 
+    if is_run and not os.path.isdir(PDF_BASE_DIR):
+        print_error(f"PDF 根目录不存在: {PDF_BASE_DIR}。为避免把整库记录误判为缺失，已拒绝执行。")
+        conn.close()
+        return
+
     to_delete = []
 
     for r_id, title, pdf_path in rows:
@@ -2172,6 +2252,13 @@ def run_clean_missing_records(args):
 
     print_step(f"发现物理文件已不存在但数据库中残留的记录数: {len(to_delete)}")
     print("=" * 60)
+
+    # 全量检查时若所有记录都被判定缺失，通常意味着 PDF 目录未挂载或配置错误。
+    # 此时执行级联删除会清空整个资源表，必须显式拒绝而不是静默删除。
+    if is_run and len(rows) >= 20 and len(to_delete) == len(rows):
+        print_error("全部 PDF 记录均被判定为缺失，疑似 PDF 根目录未挂载或配置错误，已拒绝执行批量删除。")
+        conn.close()
+        return
 
     if not to_delete:
         print_success("没有需要清理的记录。")
@@ -2289,6 +2376,7 @@ def interactive_menu():
             setattr(args, "run", confirm_action("是否正式启动重建缺失 PDF 任务？", default=False))
             run_rebuild(args)
         elif choice == "5":
+            setattr(args, "run", confirm_action("是否正式检查并移动多余 PDF？", default=False))
             run_orphan(args)
         elif choice == "6":
             setattr(args, "run", confirm_action("是否正式将未关联物理文件写入数据库？", default=False))
@@ -2297,6 +2385,7 @@ def interactive_menu():
             setattr(args, "run", confirm_action("是否正式清理缺失记录（【强制级联清理关联 PDF】）？", default=False))
             run_clean_missing_records(args)
         elif choice == "8":
+            setattr(args, "run", confirm_action("是否正式执行 PDF 去重与引用纠偏？", default=False))
             run_dedup(args)
         else:
             print_warning("无效的序号。")

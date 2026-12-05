@@ -168,7 +168,7 @@ def _get_default_pdf_base_dir():
             logger.info("已创建 PDF 输出目录: %s", pdf_dir)
             return pdf_dir
         except Exception as e:
-            logger.warning("PDF_BASE_DIR 环境变量指向的目录不可用 (%s)，回退到默认路径: %s", e, pdf_dir)
+            logger.warning("PDF_BASE_DIR 环境变量指向的目录不可用 (%s)，回退到默认路径: %s", e, DEFAULT_PDF_BASE_DIR)
     # 否则，如果是本地模式，检查默认的几个备选路径（相对于项目根目录）
     _LOCAL_PDF_PATHS = [
         DEFAULT_PDF_BASE_DIR,

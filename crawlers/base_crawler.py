@@ -243,6 +243,10 @@ class BaseCrawler:
             status = "circuit_break"
         elif self.failed_categories:
             status = "partial_success"
+        elif self.total_inserted_count == 0 and self.total_failed_pages > 0:
+            # 失败页数未达到熔断阈值（如单板块爬虫总页数不足 5 页）时，
+            # 也不能把零入库的全失败运行误报为 success。
+            status = "failed"
 
         summary_data = {
             "crawler": self.source_name,
@@ -461,6 +465,7 @@ class BaseCrawler:
                 if not self.quiet:
                     title_preview = (raw_item.get('title', '') if isinstance(raw_item, dict) else str(raw_item))[:40]
                     self.log.info("[%s] 标题检测为日语，跳过: %s", idx, title_preview)
+                consecutive_count = 0
                 continue
 
             # 番号预过滤（在语言过滤之后进行）
@@ -468,6 +473,7 @@ class BaseCrawler:
                 if not self.quiet:
                     title_preview = (raw_item.get('title', '') if isinstance(raw_item, dict) else str(raw_item))[:40]
                     self.log.info("[%s] 标题检测包含番号，跳过: %s", idx, title_preview)
+                consecutive_count = 0
                 continue
 
             if is_existing:
@@ -477,10 +483,9 @@ class BaseCrawler:
                     if not self.quiet:
                         self.log.info("[%s] 网址已存在数据库中，跳过抓取: %s", idx, url)
                         self.log.info("[*] 连续发现已存在数据: %s/%s", consecutive_count, self.max_consecutive_existing)
-                        if consecutive_count >= self.max_consecutive_existing:
-                            self.log.info("\n[触发停止条件] 连续 %s 条数据已存在，停止处理当前页！", self.max_consecutive_existing)
-                            early_stop_triggered = True
-                            break
+                    if consecutive_count >= self.max_consecutive_existing and not early_stop_triggered:
+                        self.log.info("\n[触发停止条件] 连续 %s 条数据已存在，当前页处理完后停止后续翻页！", self.max_consecutive_existing)
+                        early_stop_triggered = True
                 else:
                     if not self.quiet:
                         self.log.info("[%s] 网址已存在数据库中，跳过抓取: %s", idx, url)
@@ -546,7 +551,9 @@ class BaseCrawler:
                     # 无论成功或异常，都在线程池关闭前提交清理任务给工作线程，在线程自身内释放 Playwright 资源
                     self.log.info("正在清理工作线程的浏览器资源...")
                     clean_futures = []
-                    for _ in range(max_workers):
+                    # 提交两倍于线程数的清理任务，确保每个 worker 线程至少执行一次，
+                    # 避免清理任务分配不均导致部分线程的 Playwright 资源未释放。
+                    for _ in range(max_workers * 2):
                         try:
                             clean_futures.append(executor.submit(browser_factory.destroy_thread_resources))
                         except Exception:
@@ -597,6 +604,7 @@ class BaseCrawler:
         inserted_count = 0
         skipped_count = 0
         early_stop_triggered = False
+        resource_link_skipped = 0
 
         filtered_out_urls = []
 
@@ -643,16 +651,18 @@ class BaseCrawler:
             resource_links = [d.get('resource_link') for d in results]
             existing_links = self.db_manager.filter_existing_resource_links(resource_links)
             filtered_results = []
-            resource_link_skipped = 0
+            seen_links = set()
             for d in results:
                 link = d.get('resource_link', '')
-                if link and link in existing_links:
+                if link and (link in existing_links or link in seen_links):
                     resource_link_skipped += 1
                     if d.get('url'):
                         filtered_out_urls.append(d.get('url'))
                     if not self.quiet:
                         self.log.info("[*] 磁力链接已存在数据库中，跳过: %s...", link[:60])
                 else:
+                    if link:
+                        seen_links.add(link)
                     filtered_results.append(d)
             if resource_link_skipped > 0:
                 self.log.info("[*] 磁力链接去重过滤掉 %s 条", resource_link_skipped)
@@ -675,13 +685,14 @@ class BaseCrawler:
                     if consecutive_count >= self.max_consecutive_existing:
                         early_stop_triggered = True
         else:
-            # 当整批数据都被过滤/跳过时，如果启用了早停机制，累加跳过数量
+            # 当整批数据都被过滤/跳过时，只有磁力链接重复属于「已存在」，
+            # 语言/番号过滤不能累加连续已存在计数，否则会误触发早停。
             if filtered_out_urls:
                 skipped_count = len(filtered_out_urls)
-                if self.max_consecutive_existing is not None:
-                    consecutive_count += skipped_count
+                if self.max_consecutive_existing is not None and resource_link_skipped > 0:
+                    consecutive_count += resource_link_skipped
                     if not self.quiet:
-                        self.log.info("[*] 过滤跳过 %s 条已存在/不合格数据，连续已存在计数: %s/%s", skipped_count, consecutive_count, self.max_consecutive_existing)
+                        self.log.info("[*] 磁力链接重复 %s 条，连续已存在计数: %s/%s", resource_link_skipped, consecutive_count, self.max_consecutive_existing)
                     if consecutive_count >= self.max_consecutive_existing:
                         early_stop_triggered = True
 
@@ -703,6 +714,9 @@ class BaseCrawler:
 
     def _retry_category_failed_items(self, failed_list_pages, failed_subpage_items, max_workers, class_name=None):
         """板块结束时的末尾补救重试：对跳过的列表页与抓取失败的资源子页面再重试一次"""
+        if self.circuit_breaker_tripped:
+            self.log.warning("[*] 已触发熔断，跳过板块末尾补救重试，避免继续空转请求。")
+            return
         cat_label = f"[{class_name}]" if class_name else f"[{self.source_name}]"
         
         # 1. 过滤已存在的资源项（避免重复抓取）
@@ -1182,7 +1196,10 @@ class BaseCrawler:
                     all_states = self.db_manager.load_crawl_state(self.source_name) or {}
                     state = all_states.get(single_state_key)
                     if state:
-                        saved_page = int(state.get("page_num") or start_page)
+                        try:
+                            saved_page = int(state.get("page_num") or start_page)
+                        except (TypeError, ValueError):
+                            saved_page = start_page
                         if saved_page > end_page:
                             self.log.info(
                                 "[断点续爬] %s 已抓取至第 %s 页（本次结束页 %s），无需重复爬取",
@@ -1651,7 +1668,10 @@ class DomainRotationMixin:
         Returns:
             True 如果域名列表已更新，False 如果无变化或未检测到跳转页
         """
-        if not content or ("正在检测" not in content and "available_domain_html" not in content and "403 Forbidden" not in content):
+        if not content or not any(
+            marker in content
+            for marker in ("正在检测", "available_domain", "available_domain_html", "403 Forbidden", "js.php?jump")
+        ):
             return False
         
         new_domains = self._extract_domains_from_text(content)
@@ -1784,7 +1804,7 @@ class DomainRotationMixin:
                     # 在线程池关闭前，提交清理任务给工作线程
                     from utils.browser_factory import browser_factory
                     clean_futures = []
-                    for _ in range(2):
+                    for _ in range(4):
                         try:
                             clean_futures.append(executor.submit(browser_factory.destroy_thread_resources))
                         except Exception:
@@ -2366,13 +2386,13 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
 
             # 2. 兜底使用 Playwright
             if not detail_html:
+                page = None
                 try:
                     _, _, context = self._get_thread_resources()
                     page = context.new_page()
                     page.goto(url, timeout=15000, wait_until="domcontentloaded")
                     time.sleep(random.uniform(2.0, 4.0))
                     html = page.content()
-                    page.close()
                     if "var __data__" in html or "magnet:?" in html or self._is_valid_detail_page(html):
                         detail_html = html
                         break
@@ -2387,6 +2407,12 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
                             redirect_content = html
                 except Exception as e:
                     self.log.error("[-] Playwright 兜底抓取详情页异常 (%s): %s", url, e)
+                finally:
+                    if page is not None:
+                        try:
+                            page.close()
+                        except Exception:
+                            pass
 
             if detail_html:
                 break

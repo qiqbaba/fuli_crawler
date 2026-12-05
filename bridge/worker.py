@@ -22,6 +22,7 @@ builtins.input = lambda *args, **kwargs: "n"
 
 def _system_health(params: Dict[str, Any]) -> None:
     import sqlite3
+    from contextlib import closing
 
     import config
     from config import PDF_BASE_DIR, get_db_path, use_r2, use_supabase
@@ -33,7 +34,7 @@ def _system_health(params: Dict[str, Any]) -> None:
         print(f"数据库路径: {db_path}")
     print(f"数据库存在: {os.path.exists(db_path)}")
     if os.path.exists(db_path):
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn:
             count = conn.execute("SELECT COUNT(*) FROM resources").fetchone()[0]
         print(f"资源记录数: {count:,}")
     if detail:
@@ -86,10 +87,19 @@ def _db_vacuum(params: Dict[str, Any]) -> None:
     from fixes.db_utils import vacuum_db
 
     db_path = get_db_path()
+    if not os.path.isfile(db_path):
+        print(f"[VACUUM] 数据库文件不存在: {db_path}")
+        raise SystemExit(1)
     before = os.path.getsize(db_path)
     print(f"[VACUUM] 开始压缩，当前大小: {before / 1024 / 1024:.1f} MB")
-    with sqlite3.connect(db_path) as conn:
-        vacuum_db(conn)
+    conn = sqlite3.connect(db_path)
+    try:
+        ok = vacuum_db(conn)
+    finally:
+        conn.close()
+    if not ok:
+        print("[VACUUM] 压缩失败，数据库保持不变")
+        raise SystemExit(1)
     after = os.path.getsize(db_path)
     print(f"[VACUUM] 完成，压缩后: {after / 1024 / 1024:.1f} MB")
 
@@ -98,6 +108,7 @@ def _warmup_cache(params: Dict[str, Any]) -> None:
     import os
     import sqlite3
     from concurrent.futures import ThreadPoolExecutor, as_completed
+    from contextlib import closing
 
     from config import get_db_path
     from fixes.warmup_pdf_cache import (
@@ -114,7 +125,7 @@ def _warmup_cache(params: Dict[str, Any]) -> None:
     quality = int(params.get("quality", 75))
     os.makedirs(PDF_THUMB_CACHE_DIR, exist_ok=True)
 
-    with sqlite3.connect(get_db_path()) as conn:
+    with closing(sqlite3.connect(get_db_path())) as conn:
         total_pdf_records = conn.execute(
             "SELECT COUNT(*) FROM resources WHERE pdf_path IS NOT NULL AND pdf_path != ''"
         ).fetchone()[0]
@@ -127,7 +138,7 @@ def _warmup_cache(params: Dict[str, Any]) -> None:
         warmup_all_pdf_cache(max_workers=workers, dpi=dpi, quality=quality)
     else:
         sql = "SELECT pdf_path FROM resources WHERE pdf_path IS NOT NULL AND pdf_path != ''"
-        with sqlite3.connect(get_db_path()) as conn:
+        with closing(sqlite3.connect(get_db_path())) as conn:
             rows = [r[0] for r in conn.execute(sql + " LIMIT ?", (limit,))]
         paths = [path for path in (resolve_pdf_path(raw) for raw in rows) if path]
         print(f"[缓存预热] 读取 {len(rows)} 条记录，命中本地 PDF {len(paths)} 个", flush=True)
@@ -208,7 +219,12 @@ def _export_links(params: Dict[str, Any]) -> None:
     if not dst.lower().endswith(".db"):
         print("[导出] 目标路径必须以 .db 结尾")
         return
-    if os.path.abspath(src) == os.path.abspath(dst):
+    try:
+        same_file = os.path.samefile(src, dst)
+    except OSError:
+        same_file = os.path.normcase(os.path.realpath(src)) == os.path.normcase(os.path.realpath(dst))
+    live_db = os.path.normcase(os.path.realpath(get_db_path()))
+    if same_file or os.path.normcase(os.path.realpath(dst)) == live_db:
         print("[导出] 源库与目标库不能是同一文件，已拒绝执行")
         return
     print(f"[导出] 源库: {src}", flush=True)
@@ -218,19 +234,22 @@ def _export_links(params: Dict[str, Any]) -> None:
             print(f"[导出] 目标文件已存在，为安全起见拒绝覆盖: {dst}")
             print("[导出] 如需重建该轻量库，请勾选「允许覆盖已存在的目标文件」")
             return
-        try:
-            os.remove(dst)
-            print(f"[导出] 已按确认删除目标文件: {dst}")
-        except OSError as exc:
-            print(f"[导出] 无法删除目标文件: {exc}")
-            return
 
     limit = int(params.get("limit", 0))
     os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+    # 先写临时文件，成功后再原子替换：避免旧导出库在重建中途失败后丢失
+    tmp_dst = f"{dst}.tmp.{os.getpid()}"
+    if os.path.exists(tmp_dst):
+        try:
+            os.remove(tmp_dst)
+        except OSError as exc:
+            print(f"[导出] 无法清理残留临时文件: {exc}")
+            return
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     src_conn = sqlite3.connect(src)
-    dst_conn = sqlite3.connect(dst)
+    dst_conn = sqlite3.connect(tmp_dst)
+    completed = False
     try:
         src_cur = src_conn.cursor()
         dst_cur = dst_conn.cursor()
@@ -275,11 +294,26 @@ def _export_links(params: Dict[str, Any]) -> None:
                 [(row[0], now) for row in chunk],
             )
         dst_conn.commit()
-        size_mb = os.path.getsize(dst) / 1024 / 1024
-        print(f"[导出] 完成: {dst} ({size_mb:.2f} MB)", flush=True)
+        completed = True
     finally:
         dst_conn.close()
         src_conn.close()
+        if not completed and os.path.exists(tmp_dst):
+            try:
+                os.remove(tmp_dst)
+            except OSError:
+                pass
+    try:
+        os.replace(tmp_dst, dst)
+    except OSError as exc:
+        print(f"[导出] 无法写入目标文件: {exc}")
+        try:
+            os.remove(tmp_dst)
+        except OSError:
+            pass
+        return
+    size_mb = os.path.getsize(dst) / 1024 / 1024
+    print(f"[导出] 完成: {dst} ({size_mb:.2f} MB)", flush=True)
 
 
 def _run_cloud_probe(params: Dict[str, Any]) -> None:
@@ -330,7 +364,10 @@ def main() -> int:
         if main_fn is None:
             print(f"[错误] 模块缺少 main(): {tool.module}")
             return 2
-        main_fn()
+        # 兼容以返回值而非 SystemExit 表示失败的模块 main()
+        result = main_fn()
+        if isinstance(result, int) and not isinstance(result, bool):
+            return result
     else:
         runner = RUNNERS.get(tool.runner)
         if runner is None:

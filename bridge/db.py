@@ -72,6 +72,10 @@ _ID_SCAN_CACHE: Dict[str, Tuple[float, Any]] = {}
 # 20 万级 PDF 目录；不同扫描键互不阻塞。
 _SCAN_LOCKS: Dict[str, threading.Lock] = {}
 _SCAN_LOCKS_GUARD = threading.Lock()
+# 扫描缓存代次：invalidate_scans 自增代次后清空缓存，未完成的扫描不会把
+# 清理前的旧结果重新写回缓存。
+_SCAN_GENERATION = 0
+_SCAN_GEN_LOCK = threading.Lock()
 
 # 磁盘孤儿数需要遍历整个 PDF 目录（20 万级文件），同步统计会让 /api/stats 阻塞
 # 数分钟。这里使用 stale-while-revalidate：先用缓存值立即响应，过期后后台刷新。
@@ -111,24 +115,26 @@ def connect():
 
 _indexes_ready = False
 _indexes_retry_after = 0.0
+_indexes_lock = threading.Lock()
 
 
 def _ensure_indexes() -> None:
     global _indexes_ready, _indexes_retry_after
-    if _indexes_ready or not os.path.exists(get_db_path()):
-        return
-    # 维护任务持锁期间 CREATE INDEX 会等待 timeout（15s）后失败；
-    # 原实现失败后不记录状态，导致每个请求都重复阻塞 15 秒。这里加 60 秒退避。
-    if time.monotonic() < _indexes_retry_after:
-        return
-    try:
-        with connect() as conn:
-            for stmt in _INDEX_STATEMENTS:
-                conn.execute(stmt)
-            conn.commit()
-        _indexes_ready = True
-    except sqlite3.Error:
-        _indexes_retry_after = time.monotonic() + 60
+    with _indexes_lock:
+        if _indexes_ready or not os.path.exists(get_db_path()):
+            return
+        # 维护任务持锁期间 CREATE INDEX 会等待 timeout（15s）后失败；
+        # 原实现失败后不记录状态，导致每个请求都重复阻塞 15 秒。这里加 60 秒退避。
+        if time.monotonic() < _indexes_retry_after:
+            return
+        try:
+            with connect() as conn:
+                for stmt in _INDEX_STATEMENTS:
+                    conn.execute(stmt)
+                conn.commit()
+            _indexes_ready = True
+        except sqlite3.Error:
+            _indexes_retry_after = time.monotonic() + 60
 
 
 def _is_allowed_pdf_path(path: str) -> bool:
@@ -177,7 +183,10 @@ def resolve_pdf_path(raw_path: str) -> str:
 
 def invalidate_scans() -> None:
     """删除记录、清理 PDF 或执行维护任务后丢弃扫描缓存。"""
-    _ID_SCAN_CACHE.clear()
+    global _SCAN_GENERATION
+    with _SCAN_GEN_LOCK:
+        _SCAN_GENERATION += 1
+        _ID_SCAN_CACHE.clear()
     resolve_pdf_path.cache_clear()
     with _ORPHAN_COUNT_LOCK:
         _ORPHAN_COUNT_STATE["ts"] = 0.0
@@ -196,9 +205,67 @@ def _cached_scan(key: str, producer) -> Any:
         hit = _ID_SCAN_CACHE.get(key)
         if hit and now - hit[0] < _ID_SCAN_TTL:
             return hit[1]
+        with _SCAN_GEN_LOCK:
+            generation = _SCAN_GENERATION
         value = producer()
-        _ID_SCAN_CACHE[key] = (time.monotonic(), value)
+        with _SCAN_GEN_LOCK:
+            if generation == _SCAN_GENERATION:
+                _ID_SCAN_CACHE[key] = (time.monotonic(), value)
         return value
+
+
+def _pdf_candidate_paths(raw_path: str) -> List[str]:
+    """按 resolve_pdf_path 的历史规则列出候选绝对路径。"""
+    if not raw_path or not isinstance(raw_path, str):
+        return []
+    if os.path.isabs(raw_path):
+        return [os.path.abspath(raw_path)]
+
+    clean_rel = raw_path.replace("\\", "/").lstrip("/")
+    stripped = clean_rel[4:] if clean_rel.startswith("pdf/") else None
+    candidates: List[str] = []
+    if stripped:
+        candidates.append(os.path.join(PDF_BASE_DIR, stripped))
+    candidates.append(os.path.join(PDF_BASE_DIR, clean_rel))
+    candidates.append(os.path.join(PROJECT_ROOT, clean_rel))
+    candidates.append(os.path.join(PROJECT_ROOT, "pdf", clean_rel))
+    if stripped:
+        candidates.append(os.path.join(PROJECT_ROOT, "pdf", stripped))
+    return candidates
+
+
+def _disk_pdf_sizes() -> Dict[str, int]:
+    """一次性遍历 PDF 目录，建立「normcase 绝对路径 -> 大小」索引。
+
+    194k 条记录逐条调用 resolve_pdf_path 会对同一批目录做上百万次 stat；
+    先扫一遍目录再查内存索引，可把首次筛选的请求耗时降一个数量级。
+    """
+    sizes: Dict[str, int] = {}
+    roots = [PDF_BASE_DIR, os.path.join(PROJECT_ROOT, "pdf")]
+    seen_roots = set()
+    for root in roots:
+        if not root:
+            continue
+        abs_root = os.path.abspath(root)
+        try:
+            real_root = os.path.realpath(abs_root)
+        except OSError:
+            continue
+        if real_root in seen_roots or not os.path.isdir(abs_root):
+            continue
+        seen_roots.add(real_root)
+        # 用 abspath（而不是 realpath）作为遍历根，保证索引键与候选路径的 abspath 写法一致；
+        # 否则 PDF_BASE_DIR 是 junction/符号链接时会出现全量误判 missing。
+        for dirpath, _dirs, filenames in os.walk(abs_root):
+            for name in filenames:
+                if not name.lower().endswith(".pdf"):
+                    continue
+                full = os.path.abspath(os.path.join(dirpath, name))
+                try:
+                    sizes[os.path.normcase(full)] = os.path.getsize(full)
+                except OSError:
+                    pass
+    return sizes
 
 
 def _scan_pdf_states() -> Dict[str, List[int]]:
@@ -212,16 +279,30 @@ def _scan_pdf_states() -> Dict[str, List[int]]:
             rows = conn.execute(
                 "SELECT id, pdf_path FROM resources WHERE pdf_path IS NOT NULL AND pdf_path != ''"
             ).fetchall()
+
+        disk_sizes = _disk_pdf_sizes()
         for row in rows:
-            resolved = resolve_pdf_path(row["pdf_path"])
-            if not resolved:
+            raw_path = row["pdf_path"]
+            resolved_size = None
+            for candidate in _pdf_candidate_paths(raw_path):
+                key = os.path.normcase(os.path.abspath(candidate))
+                if key in disk_sizes:
+                    resolved_size = disk_sizes[key]
+                    break
+
+            if resolved_size is None:
+                # 兼容绝对路径落在扫描根目录之外、或历史路径无法由候选规则推导的情况
+                resolved = resolve_pdf_path(raw_path)
+                if resolved:
+                    try:
+                        resolved_size = os.path.getsize(resolved)
+                    except OSError:
+                        resolved_size = None
+
+            if resolved_size is None:
                 states["missing"].append(row["id"])
-                continue
-            try:
-                if os.path.getsize(resolved) < 20 * 1024:
-                    states["tiny"].append(row["id"])
-            except OSError:
-                pass
+            elif resolved_size < 20 * 1024:
+                states["tiny"].append(row["id"])
         return states
 
     return _cached_scan("pdf_states", produce)
@@ -880,10 +961,28 @@ def delete_record(record_id: Any, pdf_path: str = "") -> Dict[str, Any]:
     target_pdf = ""
     if is_orphan:
         # 孤儿 ID 是扫描序号，目录内文件增删后同一个 ORPHAN-n 可能指向别的
-        # 文件。前端展示记录时已带上 pdf_path，因此优先信任该路径；只有
-        # 调用方未传路径时才回退到当前扫描结果。
-        if str(pdf_path or "").strip():
-            target_pdf = resolve_pdf_path(pdf_path)
+        # 文件。客户端传入的 pdf_path 必须仍属于当前扫描出的孤儿集合，
+        # 否则可能借过期 ID 删除仍被数据库引用的 PDF。
+        provided = str(pdf_path or "").strip()
+        if provided:
+            target_pdf = resolve_pdf_path(provided)
+            if not target_pdf:
+                return {
+                    "ok": False, "record_id": str(record_id), "db_deleted": False,
+                    "pdf_deleted": False, "other_refs": 0,
+                    "message": "PDF 路径无效或不在允许的目录内",
+                }
+            orphan_paths = set()
+            for record in _orphan_records():
+                abs_path = record.get("_abs_path") or resolve_pdf_path(record["pdf_path"])
+                if abs_path:
+                    orphan_paths.add(os.path.normcase(os.path.realpath(abs_path)))
+            if os.path.normcase(os.path.realpath(target_pdf)) not in orphan_paths:
+                return {
+                    "ok": False, "record_id": str(record_id), "db_deleted": False,
+                    "pdf_deleted": False, "other_refs": 0,
+                    "message": "该 PDF 已不再是孤儿文件（可能已被其他记录引用），已拒绝删除",
+                }
         else:
             for record in _orphan_records():
                 if record["id"] == str(record_id):

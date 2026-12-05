@@ -17,6 +17,7 @@ logger = get_logger(__name__)
 class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMixin):
     default_end_page = 20
     default_workers = 8
+    _OLD_CLUSTER_CATEGORIES = {"2935277", "2965277", "2975277"}
 
     def __init__(self, db_manager):
         super().__init__(db_manager, "jingpin_toupai")
@@ -80,13 +81,6 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
                     r = requests.get(url, headers=headers, impersonate="chrome120", timeout=20, proxies=proxies)
                     r.encoding = 'utf-8'
                     if r.status_code == 200:
-                        # 检查是否为检测跳转页面
-                        if "正在检测" in r.text or "页面跳转中" in r.text:
-                            if self._update_domains_from_redirect(r.text):
-                                self.log.info("[+] 检测到跳转线路更新，重新拉取列表页...")
-                                url = self._format_list_url(self.current_class, page_num)
-                                continue
-
                         decrypted = self.decrypt_html(r.text)
                         if decrypted:
                             if "正在检测" in decrypted or "页面跳转中" in decrypted:
@@ -94,7 +88,11 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
                                     self.log.info("[+] 检测到解密跳转线路更新，重新拉取列表页...")
                                     url = self._format_list_url(self.current_class, page_num)
                                     continue
-                            return decrypted
+                                # 域名刷新失败时绝不能把拦截页当正常列表页返回，
+                                # 否则 parse_list_page 会解析为空并连续触发熔断。
+                                self.log.warning("[-] 列表页为跳转拦截页且未能刷新域名，丢弃本次响应")
+                            else:
+                                return decrypted
                         else:
                             self.log.error("[-] 列表页解密失败")
                     else:
@@ -133,7 +131,8 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
             decoded_json = decoded_bytes.decode('utf-8')
             data = json.loads(decoded_json)
             
-            items = data.get('l', {}).get('a', [])
+            l_data = data.get('l') or {}
+            items = l_data.get('a') or []
             parsed_items = []
             for item in items:
                 href = item.get('url', '')
@@ -236,8 +235,10 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
                         url=sub_url,
                         pdf_path=''
                     )
-                    processed_data['size'] = size
-                    processed_data['resource_format'] = res_format
+                    if size:
+                        processed_data['size'] = size
+                    if res_format:
+                        processed_data['resource_format'] = res_format
                     processed_data['source'] = self.source_name
                     self.log.info("[%s] ✅ 抓取成功: %s", idx, title[:60])
                     return True, processed_data
@@ -259,9 +260,11 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
                 pdf_path=pdf_path
             )
 
-            # 覆盖具体的额外数据
-            processed_data['size'] = size
-            processed_data['resource_format'] = res_format
+            # 覆盖具体的额外数据（详情字段为空时保留标题中解析出的值）
+            if size:
+                processed_data['size'] = size
+            if res_format:
+                processed_data['resource_format'] = res_format
             processed_data['source'] = self.source_name
 
             self.log.info("[%s] ✅ 抓取成功: %s", idx, title[:60])
@@ -276,6 +279,24 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
         if "532862.xyz" in self.base_domain:
             return ["2935277", "2965277", "2975277"]
         return ["19920497", "19950497", "19960497"]
+
+    def _domain_matches_current_cluster(self, domain: str) -> bool:
+        """判断域名是否属于当前分类 ID 所用的新旧集群。"""
+        is_old_domain = "532862.xyz" in domain
+        is_old_category = self.current_class in self._OLD_CLUSTER_CATEGORIES
+        return is_old_domain == is_old_category
+
+    def _rotate_domain(self):
+        """域名轮换时只允许切换到与当前分类 ID 同集群的域名。
+
+        新旧集群的分类 ID 不通用（例如用新集群 ID 请求旧站会 404），
+        因此普通轮换若切到另一集群必须继续轮换，直到回到同集群。
+        """
+        for _ in range(len(self.domains)):
+            super()._rotate_domain()
+            if self._domain_matches_current_cluster(self.base_domain):
+                return
+        self.log.warning("[!] 未找到与当前分类同集群的可用域名，保留当前域名继续尝试")
 
     def before_category_crawl(self, category):
         """爬取分类前的准备工作"""

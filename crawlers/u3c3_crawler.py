@@ -69,6 +69,7 @@ class U3c3Crawler(BaseCrawler):
             try:
                 response = requests.get(url, headers=headers, timeout=20, proxies=proxies, impersonate="chrome120")
                 if response.status_code == 200:
+                    response.encoding = 'utf-8'
                     return response.text
                 self.log.info("[*] 页面 %s 抓取失败 (HTTP %s)，尝试重试 (%s/%s)...", page_num, response.status_code, attempt + 1, max_retries)
                 if response.status_code in (403, 407, 502, 503, 504) and proxies and is_proxy_manager_enabled():
@@ -198,7 +199,8 @@ class U3c3Crawler(BaseCrawler):
             pdf_path=''
         )
         
-        # 3. 覆盖大小字段为网页列表自带的更精准的大小值
-        data['size'] = raw_item['size_table']
+        # 3. 覆盖大小字段为网页列表自带的更精准的大小值；列表为空时保留标题解析值
+        if raw_item.get('size_table'):
+            data['size'] = raw_item['size_table']
         
         return is_existing, data

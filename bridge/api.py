@@ -25,11 +25,12 @@ app = FastAPI(title="资源库工作台 API", version="0.1.0")
 
 @app.exception_handler(sqlite3.OperationalError)
 def sqlite_busy_handler(request: Request, exc: sqlite3.OperationalError) -> JSONResponse:
-    """维护任务（VACUUM/去重/清洗）长时间持有写锁时，读接口返回 503 而不是 500。"""
-    return JSONResponse(
-        status_code=503,
-        content={"detail": f"数据库繁忙，请稍后重试: {exc}"},
-    )
+    """仅数据库锁冲突返回 503；缺表/缺列等持久性错误返回 500，避免被误当作可重试的繁忙。"""
+    message = str(exc)
+    lowered = message.lower()
+    status_code = 503 if ("locked" in lowered or "busy" in lowered) else 500
+    detail = f"数据库繁忙，请稍后重试: {exc}" if status_code == 503 else f"数据库操作失败: {message}"
+    return JSONResponse(status_code=status_code, content={"detail": detail})
 
 
 @app.get("/api/health")

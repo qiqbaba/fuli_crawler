@@ -72,7 +72,15 @@ def backup_local_db(db_path: str):
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     backup_path = f"{db_path}.bak_supabase_{timestamp}"
     try:
-        shutil.copy2(db_path, backup_path)
+        # 数据库启用了 WAL，shutil.copy2 只复制主文件会丢掉 -wal 中尚未
+        # checkpoint 的事务。必须使用 SQLite backup API 才能得到一致快照。
+        src_conn = sqlite3.connect(db_path)
+        dst_conn = sqlite3.connect(backup_path)
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+            src_conn.close()
         print(f"[+] 本地数据库备份成功: {backup_path}")
     except Exception as e:
         print(f"[-] 备份本地数据库失败: {e}")
@@ -110,6 +118,7 @@ def sync_data(db_path: str = None, do_backup: bool = True, delete_cloud: bool = 
     total_fetched = 0
     skipped_no_url = 0
     failed_batches = 0
+    failed_batch_rows = 0
     synced_ids = []
 
     initial_local_count = get_row_count(local_conn)
@@ -138,6 +147,7 @@ def sync_data(db_path: str = None, do_backup: bool = True, delete_cloud: bool = 
         print(f"[*] 已从云端读取到 {len(data_list)} 条记录 (累计: {total_fetched})...")
 
         insert_tuples = []
+        batch_items = []
         for item in data_list:
             url = item.get('url') or ''
             if not url:
@@ -160,7 +170,19 @@ def sync_data(db_path: str = None, do_backup: bool = True, delete_cloud: bool = 
                 item.get('pdf_path') or '',
                 item.get('source')
             ))
-            synced_ids.append(item.get('id'))
+            batch_items.append((item.get('id'), url))
+
+        # INSERT OR IGNORE 会静默忽略本地已存在的 url；这些云端记录不能算作
+        # 「已备份到本地」而被删除，否则云端较新的字段会被永久丢弃。
+        existing_local_urls = set()
+        if insert_tuples:
+            urls = [url for _, url in batch_items]
+            cursor = local_conn.cursor()
+            for start in range(0, len(urls), 500):
+                chunk = urls[start:start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                cursor.execute(f"SELECT url FROM resources WHERE url IN ({placeholders})", chunk)
+                existing_local_urls.update(row[0] for row in cursor.fetchall())
 
         if insert_tuples:
             try:
@@ -173,18 +195,29 @@ def sync_data(db_path: str = None, do_backup: bool = True, delete_cloud: bool = 
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ''', insert_tuples)
                 local_conn.commit()
+                # 只有事务提交成功、且确实新插入本地的记录才可安全清理云端。
+                # 同批次内重复 url 也只保留第一条对应的云端 ID，避免误删第二条。
+                new_ids = []
+                seen_new_urls = set(existing_local_urls)
+                for rid, url in batch_items:
+                    if url in seen_new_urls:
+                        continue
+                    seen_new_urls.add(url)
+                    new_ids.append(rid)
+                synced_ids.extend(new_ids)
             except Exception as e:
                 local_conn.rollback()
                 # 单批失败不应终止整个同步流程（已提交的批次是有效的，
                 # 直接 exit 会留下半同步状态且无法继续补齐剩余数据）。
                 failed_batches += 1
+                failed_batch_rows += len(insert_tuples)
                 print(f"[-] 批量写入本地 SQLite 失败（已跳过该批）: {e}")
 
         last_id = data_list[-1]['id']
 
     final_local_count = get_row_count(local_conn)
     local_added = final_local_count - initial_local_count
-    local_ignored = total_fetched - local_added
+    local_ignored = max(0, total_fetched - skipped_no_url - failed_batch_rows - local_added)
 
     print("\n" + "=" * 50)
     print("📊 同步合并结果汇报:")
@@ -207,44 +240,40 @@ def sync_data(db_path: str = None, do_backup: bool = True, delete_cloud: bool = 
     # 安全清理云端已同步数据
     should_clear = delete_cloud
     if not should_clear:
-        confirm_clear = input('''[?] 是否需要从云端数据库中删除这部分已成功备份的记录？
+        if not sys.stdin.isatty():
+            print("[*] 非交互环境，跳过云端清理（如需清理请使用 --delete-cloud）")
+            should_clear = False
+        else:
+            try:
+                confirm_clear = input('''[?] 是否需要从云端数据库中删除这部分已成功备份的记录？
     警告: 此操作将批量删除云端数据以释放配额，请输入 'DELETE' 确认执行，或按其他键跳过: ''').strip().upper()
-        should_clear = (confirm_clear == 'DELETE')
+            except (EOFError, KeyboardInterrupt):
+                print("\n[*] 已跳过云端清理")
+                confirm_clear = ""
+            should_clear = (confirm_clear == 'DELETE')
 
     if should_clear:
-        try:
-            resp_min = sb_client.table(table_name).select("id").order("id", desc=False).limit(1).execute()
-            if not resp_min.data:
-                print("[-] 无法获取云端数据最小 ID，跳过清理。")
-                return
-            min_id = resp_min.data[0]['id']
-        except Exception as e:
-            print(f"[-] 获取云端最小 ID 失败: {e}，跳过清理。")
+        # 只删除确认已成功提交到本地的 ID。空 url 记录与写入失败批次
+        # 没有本地副本，按 ID 区间删除会永久丢失这些云端数据。
+        unique_ids = [rid for rid in dict.fromkeys(synced_ids) if rid is not None]
+        if not unique_ids:
+            print("[*] 没有成功写入本地的记录，跳过云端清理。")
             return
 
-        if min_id > last_id:
-            print("[*] 最小 ID 大于同步最大 ID，无需清理。")
-            return
-
-        print(f"[*] 准备分批清理云端已同步的记录 (ID 范围: {min_id} 至 {last_id})...")
-        step = 10000
-        current_start = min_id
-        total_batches = (last_id - min_id) // step + 1
-        current_batch = 0
-
-        while current_start <= last_id:
-            current_batch += 1
-            current_end = min(current_start + step, last_id + 1)
+        step = 1000
+        total_batches = (len(unique_ids) + step - 1) // step
+        print(f"[*] 准备清理云端已成功备份的 {len(unique_ids)} 条记录（共 {total_batches} 批）...")
+        for batch_index, start in enumerate(range(0, len(unique_ids), step), 1):
+            chunk = unique_ids[start:start + step]
             try:
                 t0 = time.time()
-                sb_client.table(table_name).delete(returning="minimal").gte("id", current_start).lt("id", current_end).execute()
+                sb_client.table(table_name).delete(returning="minimal").in_("id", chunk).execute()
                 dur = time.time() - t0
-                print(f"[+] 进度 {current_batch}/{total_batches}: 已清理 ID 在 [{current_start}, {current_end}) 之间的云端记录 (耗时 {dur:.2f} 秒)")
+                print(f"[+] 进度 {batch_index}/{total_batches}: 已清理 {len(chunk)} 条云端记录 (耗时 {dur:.2f} 秒)")
             except Exception as e:
-                print(f"[-] 清理批次 [{current_start}, {current_end}) 失败: {e}")
+                print(f"[-] 清理第 {batch_index}/{total_batches} 批失败: {e}")
                 print("[!] 清理过程中断，部分数据已保留。")
                 break
-            current_start = current_end
         print("[+] 云端数据库已同步的数据清理完成！")
     else:
         print("[*] 跳过云端清理。本地已成功备份并去重合并。")
@@ -449,7 +478,9 @@ def main():
     parser.add_argument("--limit", type=int, default=0, help="限制单次清理的最大记录数 (0为不限)")
     args = parser.parse_args()
 
-    if args.clean_only:
+    if args.clean_only or args.dry_run:
+        # --dry-run 必须最高优先级：单独使用或与 --delete-cloud 组合时都只做
+        # 清理预览，绝不能先同步再真实删除云端数据。
         delete_synced_data(
             db_path=args.db,
             dry_run=args.dry_run,
