@@ -126,11 +126,13 @@ def batch_is_japanese(titles):
                 results[i] = True
             return results
 
-        # 批量检测：lingua 支持 detect_languages_of 批量接口
+        # 批量检测：detect_languages_of 返回 List[List[Language]]（每个文本
+        # 一个按置信度排序的语言列表），必须用成员判断而不是直接与单个
+        # Language 比较，否则批量路径会把所有候选都判成非日语。
         if hasattr(detector, 'detect_languages_of'):
             detected = detector.detect_languages_of(list(candidates.values()))
-            for (i, _), lang in zip(candidates.items(), detected):
-                results[i] = (lang == Language.JAPANESE)
+            for (i, _), langs in zip(candidates.items(), detected):
+                results[i] = (Language.JAPANESE in langs)
         else:
             # 回退：逐个检测
             for i, text in candidates.items():

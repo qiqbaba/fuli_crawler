@@ -256,8 +256,14 @@ def find_hash_duplicates(pdf_files: List[PDFFileInfo], max_workers: int = 16) ->
 # ===================================================================
 
 def normalize_title_variant_key(basename: str) -> str:
-    """提取文件名的归一化基础名称（剥离 .pdf 和 _1, _2 等自增后缀）"""
+    """提取文件名的归一化基础名称（剥离日期前缀与 _1, _2 等自增后缀）。
+
+    Unknown_Date_title.pdf 与 2024-01-01_title.pdf 本质是同一资源的不同
+    日期版本，必须归入同一变体组后再用内容 MD5 校验，否则 name 模式
+    会漏掉跨日期前缀的重复文件。
+    """
     name = basename[:-4] if basename.lower().endswith(".pdf") else basename
+    name = re.sub(r"^(?:\d{4}-\d{2}-\d{2}|Unknown_Date)_", "", name, flags=re.IGNORECASE)
     # 剥离末尾的 _1, _2 等数字后缀
     name = re.sub(r"_\d+$", "", name)
     return name.strip().lower()
@@ -452,6 +458,19 @@ def execute_dedup_plans(
     total_files_to_remove = sum(len(p.duplicates) for p in plans)
     total_bytes_to_reclaim = sum(p.reclaim_bytes for p in plans)
 
+    # 主保留文件若在扫描后消失（被其它任务移动/删除），必须先剔除该组。
+    # 否则下面先改库的流程会把数据库引用指向一个不存在的文件，形成死链。
+    valid_plans: List[DedupActionPlan] = []
+    for p in plans:
+        if not os.path.exists(p.primary.path):
+            print(f"[!] 主保留文件不存在，跳过该组: {p.primary.path}")
+            continue
+        valid_plans.append(p)
+    plans = valid_plans
+    total_groups = len(plans)
+    total_files_to_remove = sum(len(p.duplicates) for p in plans)
+    total_bytes_to_reclaim = sum(p.reclaim_bytes for p in plans)
+
     # 汇总重定向映射: old_rel_path -> new_rel_path
     global_redirect_map: Dict[str, str] = {}
     for p in plans:
@@ -489,42 +508,44 @@ def execute_dedup_plans(
     if sync_db and os.path.exists(db_path) and global_redirect_map:
         print("[*] 正在同步纠偏数据库中的 pdf_path 引用...")
         conn = get_connection(db_path)
-        cursor = conn.cursor()
+        try:
+            cursor = conn.cursor()
 
-        updated_records = 0
-        # 批量更新数据库引用（同时兼容绝对路径、相对路径与斜杠差异）
-        cursor.execute("SELECT id, pdf_path FROM resources WHERE pdf_path IS NOT NULL AND pdf_path != ''")
-        path_rows = cursor.fetchall()
+            updated_records = 0
+            # 批量更新数据库引用（同时兼容绝对路径、相对路径与斜杠差异）
+            cursor.execute("SELECT id, pdf_path FROM resources WHERE pdf_path IS NOT NULL AND pdf_path != ''")
+            path_rows = cursor.fetchall()
 
-        # 先把数据库路径按 to_relative_path 归一化建立索引，再按重定向键直接查表。
-        # 原实现是「每个重定向键都遍历整张表」，在 20 万级记录 + 上千个重复文件时
-        # 复杂度会变成 O(重定向数 × 记录数)，单个去重任务要跑数小时。
-        ids_by_rel = defaultdict(list)
-        for rid, p_val in path_rows:
-            # Windows 路径大小写不敏感，数据库里记录的大小写可能与磁盘扫描结果不同，
-            # 统一转小写后再匹配，避免重定向漏改并留下断链。
-            ids_by_rel[to_relative_path(p_val).replace("\\", "/").lower()].append(rid)
+            # 先把数据库路径按 to_relative_path 归一化建立索引，再按重定向键直接查表。
+            # 原实现是「每个重定向键都遍历整张表」，在 20 万级记录 + 上千个重复文件时
+            # 复杂度会变成 O(重定向数 × 记录数)，单个去重任务要跑数小时。
+            ids_by_rel = defaultdict(list)
+            for rid, p_val in path_rows:
+                # Windows 路径大小写不敏感，数据库里记录的大小写可能与磁盘扫描结果不同，
+                # 统一转小写后再匹配，避免重定向漏改并留下断链。
+                ids_by_rel[to_relative_path(p_val).replace("\\", "/").lower()].append(rid)
 
-        for old_rel, new_rel in global_redirect_map.items():
-            target_ids = ids_by_rel.pop(old_rel.replace("\\", "/").lower(), None)
-            if not target_ids:
-                continue
-            for start in range(0, len(target_ids), 500):
-                chunk = target_ids[start:start + 500]
-                placeholders = ",".join("?" for _ in chunk)
-                cursor.execute(
-                    f"UPDATE resources SET pdf_path = ? WHERE id IN ({placeholders})",
-                    [new_rel, *chunk],
-                )
-                updated_records += cursor.rowcount
+            for old_rel, new_rel in global_redirect_map.items():
+                target_ids = ids_by_rel.pop(old_rel.replace("\\", "/").lower(), None)
+                if not target_ids:
+                    continue
+                for start in range(0, len(target_ids), 500):
+                    chunk = target_ids[start:start + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    cursor.execute(
+                        f"UPDATE resources SET pdf_path = ? WHERE id IN ({placeholders})",
+                        [new_rel, *chunk],
+                    )
+                    updated_records += cursor.rowcount
 
-        conn.commit()
-        stats["db_records_redirected"] = updated_records
-        print(f"[+] 数据库引用纠偏完成: 成功重定向了 {updated_records} 条记录的 pdf_path！")
+            conn.commit()
+            stats["db_records_redirected"] = updated_records
+            print(f"[+] 数据库引用纠偏完成: 成功重定向了 {updated_records} 条记录的 pdf_path！")
 
-        # 压缩数据库
-        vacuum_db(conn)
-        conn.close()
+            # 压缩数据库
+            vacuum_db(conn)
+        finally:
+            conn.close()
 
     # 3. 物理文件删除或隔离
     if trash_dir:

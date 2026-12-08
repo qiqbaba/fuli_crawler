@@ -1,5 +1,7 @@
 import re
+import time
 from urllib.parse import urljoin
+from curl_cffi import requests
 from bs4 import BeautifulSoup
 from crawlers.base_crawler import PlaywrightBaseCrawler
 from utils.fanhao_filter import has_fanhao
@@ -23,6 +25,7 @@ class GcbtCrawler(PlaywrightBaseCrawler):
         self.proxy_test_url = "https://gcbt.net/"
         self.proxy_expected_content = "GCBT"
         self.check_resource_link = True  # 启用磁力链接二次去重
+        self.site_unavailable = False    # 站点级 5xx 故障时跳过本次抓取，避免误报爬虫熔断
         # 默认早停阈值为连续 20 条已存在记录
         self.max_consecutive_existing = 20
         self.max_consecutive_duplicate_pages = 3
@@ -38,6 +41,43 @@ class GcbtCrawler(PlaywrightBaseCrawler):
         return urljoin(self.base_url, f"page/{page_num}/")
 
     # _http_get 继承自 BaseCrawler，无需重复实现
+
+    def _site_available(self, attempts=3):
+        """探测站点是否可用。
+
+        2026-12 起 gcbt.net 全站返回 Cloudflare 520（源站故障），
+        继续抓取只会连续 5 页网络失败并触发熔断，把 GitHub Action 标红。
+        这里先做健康检查，源站恢复后再正常抓取。
+        """
+        for i in range(attempts):
+            try:
+                r = requests.get(self.base_url, impersonate="chrome120", timeout=(4, 15))
+                if r.status_code == 200:
+                    return True
+                self.log.warning("[-] 站点健康检查返回 HTTP %s (%s/%s)", r.status_code, i + 1, attempts)
+            except Exception as e:
+                self.log.warning("[-] 站点健康检查异常 (%s/%s): %s", i + 1, attempts, e)
+            if i < attempts - 1:
+                time.sleep(5)
+        return False
+
+    def run(self, is_test=False, start_page=1, end_page=1, max_workers=None, **kwargs):
+        """站点级 5xx 故障时优雅跳过，避免误报为爬虫熔断导致 CI 失败。"""
+        if not self._site_available():
+            self.site_unavailable = True
+            msg = (f"[{self.source_name}] 站点 {self.base_url} 当前返回 5xx/不可达，"
+                   "跳过本次抓取，待站点恢复后自动继续")
+            self.log.warning(msg)
+            print(f"::warning title=站点暂不可用 [{self.source_name}]::{msg}", flush=True)
+            return
+        self.site_unavailable = False
+        return super().run(
+            is_test=is_test,
+            start_page=start_page,
+            end_page=end_page,
+            max_workers=max_workers,
+            **kwargs
+        )
 
     def fetch_list_page(self, page_num):
         """抓取列表页内容"""
@@ -135,33 +175,45 @@ class GcbtCrawler(PlaywrightBaseCrawler):
                 href = a.get('href', '').strip()
                 if not href:
                     continue
+                # 详情页常用相对链接，先补全为绝对地址，避免把
+                # /xxx.torrent、rlink.php 之类原样写进 resource_link。
+                href = urljoin(sub_url, href)
                 # rmdown 种子哈希转换
                 if 'rmdown.com/link.php' in href:
-                    rm_match = re.search(r'hash=([0-9a-fA-F]{42,43})', href)
+                    # rmdown 可能返回标准 40 位或带前缀的 42/43 位哈希
+                    rm_match = re.search(r'hash=([0-9a-fA-F]{40,43})', href)
                     if rm_match:
                         btih = rm_match.group(1)[-40:].lower()
                         download_links.append(f"magnet:?xt=urn:btih:{btih}")
-                # 磁力链接直采
+                # 磁力链接直采（BTIH 同时接受 40 位 hex 与 32 位 Base32）
                 elif href.lower().startswith('magnet:'):
-                    mag_match = re.search(r'magnet:\?xt=urn:btih:([0-9a-fA-F]{40})', href, re.IGNORECASE)
+                    mag_match = re.search(
+                        r'magnet:\?xt=urn:btih:([0-9a-fA-F]{40}|[A-Z2-7]{32})',
+                        href, re.IGNORECASE
+                    )
                     if mag_match:
                         download_links.append(href)
                 # 其他外部种子跳转页
                 elif any(domain in href for domain in ['82bt.com', 'rlink.php']) or href.endswith('.torrent'):
                     if 'javascript:' not in href and not any(ad in href for ad in ['t66y.com', 'bitbucket.org', 'chinaurl.github.io', 'madouqu.com', 'taocili.com']):
                         download_links.append(href)
-        else:
-            # 备用解析：当页面缺少 <article> 标签时，尝试从 body 中提取链接
+        if not download_links:
+            # 备用解析：article 缺失，或 article 内没有扫描到链接时，
+            # 从整页锚点兜底（部分模板把下载区放在 </article> 之外）。
             for a in soup.find_all('a'):
                 href = a.get('href', '').strip()
                 if not href:
                     continue
+                href = urljoin(sub_url, href)
                 if href.lower().startswith('magnet:'):
-                    mag_match = re.search(r'magnet:\?xt=urn:btih:([0-9a-fA-F]{40})', href, re.IGNORECASE)
+                    mag_match = re.search(
+                        r'magnet:\?xt=urn:btih:([0-9a-fA-F]{40}|[A-Z2-7]{32})',
+                        href, re.IGNORECASE
+                    )
                     if mag_match:
                         download_links.append(href)
                 elif 'rmdown.com/link.php' in href:
-                    rm_match = re.search(r'hash=([0-9a-fA-F]{42,43})', href)
+                    rm_match = re.search(r'hash=([0-9a-fA-F]{40,43})', href)
                     if rm_match:
                         btih = rm_match.group(1)[-40:].lower()
                         download_links.append(f"magnet:?xt=urn:btih:{btih}")
@@ -175,7 +227,8 @@ class GcbtCrawler(PlaywrightBaseCrawler):
                 resource_link = download_links[0]
         else:
             resource_link = ""
-            self.log.warning("[%s] 未找到下载链接，resource_link 置空", idx)
+            self.log.warning("[%s] 未找到下载链接，跳过该条记录（避免入库空链接）", idx)
+            return False, None
             
         self.log.info("[%s] ✅ 抓取成功: %s | 时间: %s | 大小: %s | 链接: %s...", idx, title[:40], pub_time, size, resource_link[:40])
 

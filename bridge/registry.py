@@ -694,7 +694,9 @@ def normalize_params(tool: Tool, raw: Dict[str, Any]) -> Dict[str, Any]:
         elif spec.type == "int":
             try:
                 value = int(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
+                # JSON 中的 1e999 会被解析为 float('inf')，int(inf) 抛
+                # OverflowError；与非法字符串一样回退到默认值，避免 500。
                 value = int(spec.default)
             if spec.min_value is not None:
                 value = max(spec.min_value, value)

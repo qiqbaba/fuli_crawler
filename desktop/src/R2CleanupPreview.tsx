@@ -8,7 +8,9 @@ export default function R2CleanupPreview({ prefix, localDir }: { prefix: string;
     enabled: false,
     staleTime: 0,
   })
-  const data = query.data
+  // refetch 失败时 React Query 会保留上一次成功数据；失败时必须隐藏旧结果，
+  // 否则用户会把上一次的候选统计当成当前预检结果。
+  const data = query.isError ? undefined : query.data
 
   return (
     <div className="aux-panel">

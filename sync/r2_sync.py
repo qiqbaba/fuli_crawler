@@ -514,6 +514,19 @@ def delete_all_objects(client, objects, dry_run=False, max_workers=10):
     return deleted, failed
 
 
+def _looks_like_pdf(path: str) -> bool:
+    """粗校验本地文件确实是 PDF（至少包含 PDF magic header）。
+
+    大小相等只能排除截断文件，无法排除同名不同内容或伪装文件；在自动
+    删除云端唯一副本前增加文件头校验，降低误删风险。
+    """
+    try:
+        with open(path, "rb") as f:
+            return f.read(5) == b"%PDF-"
+    except OSError:
+        return False
+
+
 def classify_delete_candidates(delete_candidates, output_dir, extra_search_dirs=None):
     """按本地是否存在有效副本，把待删除对象拆分为 (local_have, local_missing)。
 
@@ -537,10 +550,15 @@ def classify_delete_candidates(delete_candidates, output_dir, extra_search_dirs=
                 local_size = os.path.getsize(local_path)
             except OSError:
                 continue
-            # 只有本地文件大小与云端对象完全一致才算有效副本；下载中断留下的
-            # 非空残缺文件不能作为从 R2 删除唯一完整副本的依据。
-            # 云端对象缺少 Size 时无法确认副本完整性，保守归入 local_missing。
-            if expected_size is not None and local_size == expected_size:
+            # 只有本地文件大小与云端对象完全一致、且文件头确为 PDF 才算
+            # 有效副本；下载中断留下的残缺文件或同名非 PDF 文件不能作为
+            # 从 R2 删除唯一完整副本的依据。云端对象缺少 Size 时同样保守
+            # 归入 local_missing。
+            if (
+                expected_size is not None
+                and local_size == expected_size
+                and _looks_like_pdf(local_path)
+            ):
                 found_local = True
                 break
         if found_local:

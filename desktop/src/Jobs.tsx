@@ -232,6 +232,10 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
               ? '日志流超时已断开，任务可能仍在运行；可从「最近任务」重新打开该任务'
               : '任务不存在或日志流已结束；可从「最近任务」重新打开',
           )
+          if (payload.reason === 'job_not_found') {
+            // 任务已被淘汰/服务已重启，不能继续显示“运行中”和可用的取消按钮
+            setStatus((current) => (current ? { ...current, status: 'failed' } : current))
+          }
         }
       } catch {
         // 忽略格式异常的 done 帧
@@ -268,6 +272,15 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
   const setParam = (name: string, next: ParamValue) => {
     setValues((previous) => {
       const updated = { ...previous, [name]: next }
+      // 父开关关闭时同步清空依赖它的子参数：界面虽然灰显，但残留的
+      // checked=true 会在下次重新开启父项时被悄悄带上（如 r2-download
+      // 的 delete_missing 依赖 delete_after，误传 --delete-force）。
+      const dependencyMap = DEPENDENCIES[selected?.id ?? ''] ?? {}
+      if (!Boolean(next)) {
+        for (const [child, parent] of Object.entries(dependencyMap)) {
+          if (parent === name) updated[child] = false
+        }
+      }
       if (selected?.id === 'replace-domain' && name === 'preset' && presets) {
         const pair = presets[String(next)]
         if (pair) {
@@ -298,7 +311,14 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
     try {
       const payload: Record<string, unknown> = { ...values }
       const job = await api.createJob(selected.id, payload)
-      if (seq !== requestSeq.current) return
+      if (seq !== requestSeq.current) {
+        // 请求期间用户打开了历史任务：后端已经启动该 Job，不能静默丢弃。
+        // 刷新最近任务列表让用户能看到并重新打开它，避免任务在后台
+        // 运行而界面毫无提示。
+        void jobsQuery.refetch()
+        setError(`任务已提交（${job.title}，ID ${job.id}），控制台已切换到其他任务；可从「最近任务」重新打开`)
+        return
+      }
       // 只有创建成功后才清空旧控制台；创建失败时保留正在观看的任务状态。
       setLogs([])
       setStatus(job)
@@ -480,7 +500,12 @@ export default function JobsPanel({ group }: { group: 'maintenance' | 'sync' }) 
                 <span className="hint">暂无任务记录</span>
               ) : (
                 recentJobs.map((job) => (
-                  <button key={job.id} className="recent-item" onClick={() => openJob(job.id)}>
+                  <button
+                    key={job.id}
+                    className="recent-item"
+                    disabled={submitting}
+                    onClick={() => openJob(job.id)}
+                  >
                     <span className={`dot ${job.status}`} />
                     <span>{job.title}</span>
                     <span className="recent-status">

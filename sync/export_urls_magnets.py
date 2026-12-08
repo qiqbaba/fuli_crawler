@@ -51,87 +51,106 @@ def export_urls():
         print("[-] 目标数据库与源数据库是同一文件，已拒绝导出")
         return
 
-    # 连接源数据库
-    src_conn = sqlite3.connect(SRC_DB)
-    src_cursor = src_conn.cursor()
-
-    # 查询所有 url（排除 NULL 和空字符串）
-    src_cursor.execute("SELECT url FROM resources WHERE url IS NOT NULL AND url != ''")
-    rows = src_cursor.fetchall()
-    total = len(rows)
-    print(f"[+] 共读取到 {total} 条 url 记录")
-
     # 先写入临时库，成功后再原子替换，避免导出失败时丢失上一份可用数据
     tmp_db = f"{DST_DB}.tmp.{os.getpid()}"
-    if os.path.exists(tmp_db):
+    src_conn = None
+    dst_conn = None
+    try:
+        # 连接源数据库
+        src_conn = sqlite3.connect(SRC_DB)
+        src_cursor = src_conn.cursor()
+
+        # 查询所有 url（排除 NULL 和空字符串）
+        src_cursor.execute("SELECT url FROM resources WHERE url IS NOT NULL AND url != ''")
+        rows = src_cursor.fetchall()
+        total = len(rows)
+        print(f"[+] 共读取到 {total} 条 url 记录")
+
+        if os.path.exists(tmp_db):
+            try:
+                os.remove(tmp_db)
+            except OSError as exc:
+                print(f"[-] 无法清理残留临时文件: {exc}")
+                return
+
+        dst_conn = sqlite3.connect(tmp_db)
+        dst_cursor = dst_conn.cursor()
+
+        # 建表 - urls 表
+        dst_cursor.execute("""
+            CREATE TABLE IF NOT EXISTS urls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT NOT NULL,
+                exported_at TEXT NOT NULL
+            )
+        """)
+        dst_cursor.execute("CREATE INDEX IF NOT EXISTS idx_url ON urls(url)")
+
+        # 批量插入 urls
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        batch_size = 500
+        inserted = 0
+
+        for i in range(0, total, batch_size):
+            batch = rows[i:i + batch_size]
+            dst_cursor.executemany(
+                "INSERT INTO urls (url, exported_at) VALUES (?, ?)",
+                [(row[0], now) for row in batch]
+            )
+            inserted += len(batch)
+            print(f"[*] url 已写入 {inserted}/{total} 条...")
+
+        dst_conn.commit()
+
+        # ====== 导出 resource_link（磁力链接） ======
+        src_cursor.execute(
+            "SELECT resource_link FROM resources WHERE resource_link IS NOT NULL AND resource_link != ''"
+        )
+        magnet_rows = src_cursor.fetchall()
+        magnet_total = len(magnet_rows)
+        print(f"\n[+] 共读取到 {magnet_total} 条 resource_link（磁力链接）记录")
+
+        # 建表 - magnets 表
+        dst_cursor.execute("""
+            CREATE TABLE IF NOT EXISTS magnets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                resource_link TEXT NOT NULL,
+                exported_at TEXT NOT NULL
+            )
+        """)
+        dst_cursor.execute("CREATE INDEX IF NOT EXISTS idx_resource_link ON magnets(resource_link)")
+
+        # 批量插入 magnets
+        magnet_inserted = 0
+        for i in range(0, magnet_total, batch_size):
+            batch = magnet_rows[i:i + batch_size]
+            dst_cursor.executemany(
+                "INSERT INTO magnets (resource_link, exported_at) VALUES (?, ?)",
+                [(row[0], now) for row in batch]
+            )
+            magnet_inserted += len(batch)
+            print(f"[*] 磁力链接已写入 {magnet_inserted}/{magnet_total} 条...")
+
+        dst_conn.commit()
+    except Exception as exc:
+        print(f"[-] 导出失败: {exc}")
         try:
-            os.remove(tmp_db)
-        except OSError as exc:
-            print(f"[-] 无法清理残留临时文件: {exc}")
-            src_conn.close()
-            return
-
-    dst_conn = sqlite3.connect(tmp_db)
-    dst_cursor = dst_conn.cursor()
-
-    # 建表 - urls 表
-    dst_cursor.execute("""
-        CREATE TABLE IF NOT EXISTS urls (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            url TEXT NOT NULL,
-            exported_at TEXT NOT NULL
-        )
-    """)
-    dst_cursor.execute("CREATE INDEX IF NOT EXISTS idx_url ON urls(url)")
-
-    # 批量插入 urls
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    batch_size = 500
-    inserted = 0
-
-    for i in range(0, total, batch_size):
-        batch = rows[i:i + batch_size]
-        dst_cursor.executemany(
-            "INSERT INTO urls (url, exported_at) VALUES (?, ?)",
-            [(row[0], now) for row in batch]
-        )
-        inserted += len(batch)
-        print(f"[*] url 已写入 {inserted}/{total} 条...")
-
-    dst_conn.commit()
-
-    # ====== 导出 resource_link（磁力链接） ======
-    src_cursor.execute(
-        "SELECT resource_link FROM resources WHERE resource_link IS NOT NULL AND resource_link != ''"
-    )
-    magnet_rows = src_cursor.fetchall()
-    magnet_total = len(magnet_rows)
-    print(f"\n[+] 共读取到 {magnet_total} 条 resource_link（磁力链接）记录")
-
-    # 建表 - magnets 表
-    dst_cursor.execute("""
-        CREATE TABLE IF NOT EXISTS magnets (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            resource_link TEXT NOT NULL,
-            exported_at TEXT NOT NULL
-        )
-    """)
-    dst_cursor.execute("CREATE INDEX IF NOT EXISTS idx_resource_link ON magnets(resource_link)")
-
-    # 批量插入 magnets
-    magnet_inserted = 0
-    for i in range(0, magnet_total, batch_size):
-        batch = magnet_rows[i:i + batch_size]
-        dst_cursor.executemany(
-            "INSERT INTO magnets (resource_link, exported_at) VALUES (?, ?)",
-            [(row[0], now) for row in batch]
-        )
-        magnet_inserted += len(batch)
-        print(f"[*] 磁力链接已写入 {magnet_inserted}/{magnet_total} 条...")
-
-    dst_conn.commit()
-    dst_conn.close()
-    src_conn.close()
+            if os.path.exists(tmp_db):
+                os.remove(tmp_db)
+        except OSError:
+            pass
+        return
+    finally:
+        if dst_conn is not None:
+            try:
+                dst_conn.close()
+            except Exception:
+                pass
+        if src_conn is not None:
+            try:
+                src_conn.close()
+            except Exception:
+                pass
 
     try:
         os.replace(tmp_db, DST_DB)
@@ -144,13 +163,17 @@ def export_urls():
         return
 
     # 验证
-    verify_conn = sqlite3.connect(DST_DB)
-    verify_cursor = verify_conn.cursor()
-    verify_cursor.execute("SELECT COUNT(*) FROM urls")
-    url_count = verify_cursor.fetchone()[0]
-    verify_cursor.execute("SELECT COUNT(*) FROM magnets")
-    magnet_count = verify_cursor.fetchone()[0]
-    verify_conn.close()
+    verify_conn = None
+    try:
+        verify_conn = sqlite3.connect(DST_DB)
+        verify_cursor = verify_conn.cursor()
+        verify_cursor.execute("SELECT COUNT(*) FROM urls")
+        url_count = verify_cursor.fetchone()[0]
+        verify_cursor.execute("SELECT COUNT(*) FROM magnets")
+        magnet_count = verify_cursor.fetchone()[0]
+    finally:
+        if verify_conn is not None:
+            verify_conn.close()
 
     print(f"\n[✓] 导出完成！目标数据库: {DST_DB}")
     print(f"[✓] 共导出 {url_count} 条 url 记录")

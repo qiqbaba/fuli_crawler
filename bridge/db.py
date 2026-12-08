@@ -347,7 +347,23 @@ def _orphan_records() -> List[Dict[str, Any]]:
     """扫描磁盘上存在但数据库未登记的孤儿 PDF，生成 ORPHAN-n 虚拟记录。"""
 
     def produce() -> List[Dict[str, Any]]:
-        if not os.path.isdir(PDF_BASE_DIR):
+        # PDF 可能位于 config.PDF_BASE_DIR（外置盘）或项目内 pdf/ 历史目录，
+        # 与 _disk_pdf_sizes/resolve_pdf_path 的候选范围保持一致。
+        scan_roots: List[str] = []
+        seen_roots = set()
+        for raw_root in (PDF_BASE_DIR, os.path.join(PROJECT_ROOT, "pdf")):
+            if not raw_root:
+                continue
+            abs_root = os.path.abspath(raw_root)
+            try:
+                root_key = os.path.normcase(os.path.realpath(abs_root))
+            except OSError:
+                continue
+            if root_key in seen_roots or not os.path.isdir(abs_root):
+                continue
+            seen_roots.add(root_key)
+            scan_roots.append(abs_root)
+        if not scan_roots:
             _set_orphan_count(0)
             return []
         from utils.pdf_utils import parse_filename
@@ -372,34 +388,35 @@ def _orphan_records() -> List[Dict[str, Any]]:
 
         records: List[Dict[str, Any]] = []
         index = 1
-        for root, _dirs, files in os.walk(PDF_BASE_DIR):
-            for name in files:
-                if not name.lower().endswith(".pdf"):
-                    continue
-                full_path = os.path.join(root, name)
-                rel = os.path.relpath(full_path, PDF_BASE_DIR).replace("\\", "/").lower()
-                if rel in db_paths or name.lower() in db_paths:
-                    continue
-                try:
-                    size = os.path.getsize(full_path)
-                except OSError:
-                    continue
-                pub_date, title = parse_filename(name)
-                stem = name[:-4]
-                source = "未知"
-                for known in known_sources:
-                    if stem.endswith(f"_{known}"):
-                        source = known
-                        title = (title or "")[: -(len(known) + 1)].rstrip("_")
-                        break
-                try:
-                    # 统一存为相对 PDF 根目录的写法（pdf/年份/文件名.pdf），
-                    # 与数据库记录一致；跨盘符时也不会把绝对路径写进前端。
-                    rel_under_base = os.path.relpath(full_path, PDF_BASE_DIR).replace("\\", "/")
-                    stored_path = f"pdf/{rel_under_base}"
-                except ValueError:
-                    stored_path = full_path
-                records.append({
+        for scan_root in scan_roots:
+            for root, _dirs, files in os.walk(scan_root):
+                for name in files:
+                    if not name.lower().endswith(".pdf"):
+                        continue
+                    full_path = os.path.join(root, name)
+                    rel = os.path.relpath(full_path, scan_root).replace("\\", "/").lower()
+                    if rel in db_paths or name.lower() in db_paths:
+                        continue
+                    try:
+                        size = os.path.getsize(full_path)
+                    except OSError:
+                        continue
+                    pub_date, title = parse_filename(name)
+                    stem = name[:-4]
+                    source = "未知"
+                    for known in known_sources:
+                        if stem.endswith(f"_{known}"):
+                            source = known
+                            title = (title or "")[: -(len(known) + 1)].rstrip("_")
+                            break
+                    try:
+                        # 统一存为相对 PDF 根目录的写法（pdf/年份/文件名.pdf），
+                        # 与数据库记录一致；跨盘符时也不会把绝对路径写进前端。
+                        rel_under_base = os.path.relpath(full_path, scan_root).replace("\\", "/")
+                        stored_path = f"pdf/{rel_under_base}"
+                    except ValueError:
+                        stored_path = full_path
+                    records.append({
                     "id": f"ORPHAN-{index}",
                     "title": title or name,
                     "category": "磁盘孤儿",
@@ -1070,9 +1087,17 @@ def list_backups() -> List[Dict[str, Any]]:
     folder = os.path.dirname(os.path.abspath(db_path))
     items: List[Dict[str, Any]] = []
     # backup_db 生成的是 all_data.db.bak_<tag>_<timestamp>，只匹配 *.bak
-    # 会让所有真实备份都从清单里消失。
+    # 会让所有真实备份都从清单中消失；但也不能把同目录任意 .bak 文件
+    # （配置/凭证备份）当作数据库备份暴露出去。
     for path in glob.glob(os.path.join(folder, "*.bak*")):
         if not os.path.isfile(path):
+            continue
+        name = os.path.basename(path).lower()
+        if ".db.bak" not in name and ".sqlite.bak" not in name:
+            continue
+        try:
+            stat = os.stat(path)
+        except OSError:
             continue
         try:
             stat = os.stat(path)

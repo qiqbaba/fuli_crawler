@@ -64,7 +64,7 @@ class U3c3Crawler(BaseCrawler):
             # 获取代理配置，最后一次尝试使用直连
             proxies = None
             if attempt < max_retries - 1:
-                proxies = get_effective_proxy()
+                proxies = get_effective_proxy(source=self.source_name)
             
             try:
                 response = requests.get(url, headers=headers, timeout=20, proxies=proxies, impersonate="chrome120")
@@ -75,13 +75,13 @@ class U3c3Crawler(BaseCrawler):
                 if response.status_code in (403, 407, 502, 503, 504) and proxies and is_proxy_manager_enabled():
                     manager = get_proxy_manager()
                     if manager and "http" in proxies:
-                        manager.report_failure(proxies["http"])
+                        manager.report_failure(proxies["http"], source=self.source_name)
             except Exception as e:
                 self.log.info("[*] 页面 %s 抓取异常 (%s)，尝试重试 (%s/%s)...", page_num, e, attempt + 1, max_retries)
                 if proxies and is_proxy_manager_enabled():
                     manager = get_proxy_manager()
                     if manager and "http" in proxies:
-                        manager.report_failure(proxies["http"])
+                        manager.report_failure(proxies["http"], source=self.source_name)
             if attempt < max_retries - 1:
                 time.sleep(random.uniform(2.0, 4.0))
             
@@ -150,11 +150,17 @@ class U3c3Crawler(BaseCrawler):
             date_str = tds[4].text.strip()
             
             # 6. 提取云盘 (PikPak 链接)
+            # 云盘列可能先出现 javascript:; 按钮或相对广告链接，必须遍历
+            # 所有 anchor 只取 http(s) 地址，优先 keepshare/mypikpak。
             cloud_td = tds[5]
-            cloud_a = cloud_td.find('a')
             pikpak_link = ""
-            if cloud_a:
-                pikpak_link = cloud_a.get('href', '').strip()
+            for cloud_a in cloud_td.find_all('a', href=True):
+                href_val = (cloud_a.get('href') or '').strip()
+                if not href_val.lower().startswith(("http://", "https://")):
+                    continue
+                pikpak_link = href_val
+                if "keepshare" in href_val.lower() or "mypikpak" in href_val.lower():
+                    break
                 
             parsed_items.append({
                 'title': title,
@@ -185,8 +191,10 @@ class U3c3Crawler(BaseCrawler):
                 real_pikpak = get_pikpak_link(pikpak_link, timeout=30, quiet=self.quiet)
             except Exception:
                 pass
+            # 解析失败时不要把 keepshare/中转地址或无效链接当 PikPak
+            # 链接入库，留空让下游按“无 PikPak”处理。
             if not real_pikpak:
-                real_pikpak = pikpak_link
+                real_pikpak = None
                 
         # 2. 调用公共清洗逻辑
         data = self.clean_common_metadata(

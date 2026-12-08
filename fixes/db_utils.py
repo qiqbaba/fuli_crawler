@@ -340,6 +340,27 @@ def export_to_json(data: Any, filename: str, output_dir: Optional[str] = None) -
 # 3. 级联数据安全与物理文件清理 (删除记录时强制删除 PDF)
 # ===================================================================
 
+def _is_allowed_pdf_file(path: str, project_root: str) -> bool:
+    """只允许删除 PDF_BASE_DIR 或项目根目录内的 PDF 文件。
+
+    数据库中的 pdf_path 若被历史数据/手工修改为任意绝对路径，级联删除
+    不应成为删除本地任意文件的入口。
+    """
+    real = os.path.realpath(path)
+    try:
+        from config import PDF_BASE_DIR
+        roots = [os.path.realpath(PDF_BASE_DIR), os.path.realpath(project_root)]
+    except Exception:
+        roots = [os.path.realpath(project_root)]
+    for root in roots:
+        try:
+            if os.path.commonpath([real, root]) == root:
+                return True
+        except (ValueError, OSError):
+            continue
+    return False
+
+
 def delete_records_cascade_pdf(
     conn: sqlite3.Connection,
     record_ids: Sequence[Union[int, str]],
@@ -390,6 +411,9 @@ def delete_records_cascade_pdf(
             all_raw_paths.add(p)
             abs_p = resolve_pdf_path(p, root)
             if abs_p and os.path.exists(abs_p):
+                if not _is_allowed_pdf_file(abs_p, root):
+                    print(f"  [-] 跳过不在允许目录内的 PDF（拒绝级联删除）: {abs_p}")
+                    continue
                 norm_key = abs_p.lower().replace("\\", "/")
                 norm_to_abs[norm_key] = abs_p
                 norm_to_raws.setdefault(norm_key, set()).add(p)

@@ -209,9 +209,10 @@ function Card({
     staleTime: 60_000,
   })
   const otherRefs = refsQuery.data?.other_refs ?? 0
-  // 引用检查返回前不能按 0 处理，否则会先显示「连带删除物理文件」的高危提示
+  const refsFailed = !isOrphan && refsQuery.isError
+  // 引用检查返回前或失败时不能按 0 处理，否则会先显示「连带删除物理文件」的高危提示
   const refsPending =
-    !isOrphan && confirming && refsQuery.data === undefined && !refsQuery.isError
+    !isOrphan && confirming && refsQuery.data === undefined && !refsFailed
 
   return (
     <article className="card">
@@ -276,7 +277,9 @@ function Card({
             确认删除&nbsp;{isOrphan ? '该磁盘孤儿文件' : `记录 #${item.id}`}？
             {isOrphan
               ? ' 将永久删除本地 PDF 文件。'
-              : refsPending
+              : refsFailed
+                ? ' 引用核对失败，请重试后再删除。'
+                : refsPending
                 ? ' 正在核对本地 PDF 的共享引用…'
                 : otherRefs > 0
                   ? ` 本地 PDF 仍被其他 ${otherRefs} 条记录共享引用，确认后仅删除本条数据库记录，物理文件将安全保留。`
@@ -287,7 +290,7 @@ function Card({
           <div className="confirm-actions">
             <button
               className="danger"
-              disabled={deleting || refsPending}
+              disabled={deleting || refsPending || refsFailed}
               onClick={() => onConfirmDelete(item)}
             >
               {deleting ? '删除中…' : '确认删除'}
@@ -351,28 +354,33 @@ function TableDeleteConfirm({
   })
   const otherRefs = refsQuery.data?.other_refs ?? 0
   // 孤儿不存在数据库记录，无需等待引用核对
+  const refsFailed = !isOrphan && refsQuery.isError
   const refsPending =
-    !isOrphan && refsQuery.data === undefined && !refsQuery.isError
+    !isOrphan && refsQuery.data === undefined && !refsFailed
   const hint = isOrphan
     ? '将永久删除该磁盘孤儿文件，此操作不可撤销'
-    : refsPending
-      ? '正在核对本地 PDF 的共享引用…'
-      : otherRefs > 0
-        ? `本地 PDF 仍被其他 ${otherRefs} 条记录共享引用，确认后仅删除本条数据库记录，物理文件安全保留`
-        : item.has_pdf
-          ? '将永久删除本条记录及对应的本地 PDF 文件，此操作不可撤销'
-          : '将删除本条数据库记录，此操作不可撤销'
+    : refsFailed
+      ? '引用核对失败，请重试后再删除'
+      : refsPending
+        ? '正在核对本地 PDF 的共享引用…'
+        : otherRefs > 0
+          ? `本地 PDF 仍被其他 ${otherRefs} 条记录共享引用，确认后仅删除本条数据库记录，物理文件安全保留`
+          : item.has_pdf
+            ? '将永久删除本条记录及对应的本地 PDF 文件，此操作不可撤销'
+            : '将删除本条数据库记录，此操作不可撤销'
   const label = isOrphan
     ? '删除孤儿'
-    : refsPending
-      ? '核对引用…'
-      : otherRefs > 0 ? '仅删记录' : item.has_pdf ? '删记录+PDF' : '确认删除'
+    : refsFailed
+      ? '核对失败'
+      : refsPending
+        ? '核对引用…'
+        : otherRefs > 0 ? '仅删记录' : item.has_pdf ? '删记录+PDF' : '确认删除'
   return (
     <>
       <button
         className="mini danger"
         title={hint}
-        disabled={deleting || refsPending}
+        disabled={deleting || refsPending || refsFailed}
         onClick={() => onConfirm(item)}
       >
         {deleting ? '删除中…' : label}
@@ -528,7 +536,9 @@ export default function Gallery() {
   const deleteMutation = useMutation({
     mutationFn: (item: RecordItem) => api.deleteRecord(item.id, item.pdf_path),
     onSuccess: (result) => {
-      setConfirmId(null)
+      // 只关闭本次删除对应的确认框；并发/延迟返回时不能误关用户
+      // 正在查看的另一条记录的确认框。
+      setConfirmId((current) => (current === String(result.record_id) ? null : current))
       if (!result.ok) {
         // 后端对「记录已不存在 / 孤儿已失效」等逻辑失败返回 200+ok:false，
         // 不能把它当成功处理，否则用户会误以为文件已删除。
@@ -604,8 +614,16 @@ export default function Gallery() {
     goToPage(parsed)
   }
 
-  const askDelete = (id: RecordItem['id']) => setConfirmId(String(id))
-  const confirmDelete = (item: RecordItem) => deleteMutation.mutate(item)
+  const askDelete = (id: RecordItem['id']) => {
+    // 删除请求进行中时禁止再打开其它记录的确认框，避免并发删除与
+    // Toast/确认框串台。
+    if (deleteMutation.isPending) return
+    setConfirmId(String(id))
+  }
+  const confirmDelete = (item: RecordItem) => {
+    if (deleteMutation.isPending) return
+    deleteMutation.mutate(item)
+  }
 
   const scrollArea = (
     <div ref={parentRef} className="gallery-scroll">

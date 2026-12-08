@@ -80,8 +80,8 @@ class BaseDBManager(ABC):
     def clear_crawl_state(self, source):
         self.state_service.clear_crawl_state(source)
 
-    def mark_source_completed(self, source):
-        self.state_service.mark_source_completed(source)
+    def mark_source_completed(self, source, page_num=None):
+        self.state_service.mark_source_completed(source, page_num=page_num)
 
     def is_source_completed(self, source):
         return self.state_service.is_source_completed(source)

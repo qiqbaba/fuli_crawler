@@ -93,7 +93,9 @@ class MadouCrawler(DecryptSiteBaseCrawler):
 
     def _is_valid_detail_page(self, html):
         """判断 Playwright 兜底时详情页是否有效"""
-        return "var __data__" in html or "magnet:?" in html or "panel-title" in html or "torrent-description" in html
+        # 基类已覆盖 var __data__ / magnet / panel-title /
+        # torrent-description / download.php / 【发布时间】等通用标记。
+        return super()._is_valid_detail_page(html)
 
     def _extract_detail_metadata(self, detail_html, raw_item):
         """从详情页提取发布时间、大小、格式（麻豆兼容两种 HTML 结构）"""

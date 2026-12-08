@@ -95,6 +95,12 @@ function basename(path: string): string {
 export default function App() {
   const [theme, setTheme] = useTheme()
   const [tab, setTab] = useState<Tab>('gallery')
+  // 记住最近一次进入的任务分组：切到画廊/统计时保持 key 不变，
+  // 否则 JobsPanel 会被卸载重挂载，正在查看的日志与控制台状态全部丢失。
+  const [jobGroup, setJobGroup] = useState<'maintenance' | 'sync'>('maintenance')
+  useEffect(() => {
+    if (tab === 'maintenance' || tab === 'sync') setJobGroup(tab)
+  }, [tab])
   // 磁盘孤儿数由服务端后台扫描刷新，定期重取以显示最新统计
   const statsQuery = useQuery({
     queryKey: ['stats'],
@@ -187,7 +193,7 @@ export default function App() {
             className="tab-host"
             style={{ display: tab === 'maintenance' || tab === 'sync' ? 'flex' : 'none' }}
           >
-            <JobsPanel key={tab === 'sync' ? 'sync' : 'maintenance'} group={tab === 'sync' ? 'sync' : 'maintenance'} />
+            <JobsPanel key={jobGroup} group={jobGroup} />
           </div>
         </div>
       </main>

@@ -205,7 +205,14 @@ class DynamoDBDeduplicationService:
     def ensure_table_exists(self):
         """确保 DynamoDB 表已存在，若不存在则创建"""
         try:
-            existing_tables = self.client.list_tables()["TableNames"]
+            # ListTables 单次最多返回 100 张表；账号表数更多时必须翻页，
+            # 否则会把已存在的表误判为不存在并触发 ResourceInUseException。
+            paginator = self.client.get_paginator("list_tables")
+            existing_tables = {
+                name
+                for page in paginator.paginate()
+                for name in page.get("TableNames", [])
+            }
             if self.table_name in existing_tables:
                 return
 
@@ -394,15 +401,35 @@ class DynamoDBDeduplicationService:
                 # DynamoDB Query 的 KeyConditionExpression 不支持 IN 操作符
                 # 改为逐个查询，使用线程池并发执行以提升性能
                 def _query_single_link(link):
-                    """查询单个 resource_link 是否存在"""
-                    response = self.client.query(
-                        TableName=self.table_name,
-                        IndexName="resource_link-index",
-                        KeyConditionExpression="resource_link = :v",
-                        ExpressionAttributeValues={":v": {"S": link}},
-                        ProjectionExpression="resource_link"
-                    )
-                    return link if response.get("Count", 0) > 0 else None
+                    """查询单个 resource_link 是否存在。
+
+                    GSI 分区键最大 1024 字节，超长链接查询必然抛
+                    ValidationException；写入端已跳过这类链接，查询端直接
+                    视为不存在。其它单链接错误也只跳过该条，不能让一个坏
+                    链接拖垮整批去重判断。
+                    """
+                    if len(link.encode("utf-8")) > 1024:
+                        return None
+                    try:
+                        response = self.client.query(
+                            TableName=self.table_name,
+                            IndexName="resource_link-index",
+                            KeyConditionExpression="resource_link = :v",
+                            ExpressionAttributeValues={":v": {"S": link}},
+                            ProjectionExpression="resource_link"
+                        )
+                        return link if response.get("Count", 0) > 0 else None
+                    except ClientError as exc:
+                        code = exc.response.get("Error", {}).get("Code", "")
+                        msg = exc.response.get("Error", {}).get("Message", "")
+                        # GSI 缺失需要向上抛出，由外层回退到 Scan 缓存模式
+                        if code == "ValidationException" and "index" in msg.lower():
+                            raise
+                        logger.warning("AWS DynamoDB 单条磁力查询失败（已跳过）: %s", exc)
+                        return None
+                    except Exception as exc:
+                        logger.warning("AWS DynamoDB 单条磁力查询异常（已跳过）: %s", exc)
+                        return None
 
                 # 使用线程池并发查询，每批最多 100 个并发任务
                 max_workers = min(100, len(links_to_query))

@@ -71,7 +71,7 @@ class TaoseCrawler(DecryptSiteBaseCrawler):
                 date_str = date_span.get_text().strip()
             else:
                 li_text = li.get_text()
-                date_match = re.search(r"\[?(\d{2}-\d{2})\]?", li_text)
+                date_match = re.search(r"(?<!\d)(\d{4}-\d{2}-\d{2}|\d{2}-\d{2})(?!\d)", li_text)
                 if date_match:
                     date_str = date_match.group(1)
 
@@ -113,7 +113,7 @@ class TaoseCrawler(DecryptSiteBaseCrawler):
 
     def _is_valid_detail_page(self, html):
         """判断 Playwright 兜底时详情页是否有效"""
-        return "var __data__" in html or "【发布时间】" in html or "【影片格式】" in html or "magnet:?" in html
+        return super()._is_valid_detail_page(html)
 
     def _should_rewrite_url(self, netloc):
         """判断是否应使用当前域名重写 URL"""

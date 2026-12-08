@@ -177,30 +177,37 @@ def is_valid_fanhao(fanhao_candidate: str, title: str, is_special_av: bool = Fal
         return False
     if prefix in BLACKLIST_WORDS:
         return False
+    is_letter_digit_prefix = bool(re.match(r'^[A-Z]\d{4}$', prefix))
     if not prefix.isalpha():
-        # 如果前缀含数字，必须符合特定番号格式如 259LUXU, 200GANA 等。
-        # 这类前缀长度为 7-9（如 259LUXU），不能套用纯字母前缀的 2-6 长度限制，
-        # 否则 UNCENSORED_LEAK_REGEX 匹配到的结果永远无法通过校验。
-        if not re.match(r'^\d{1,4}[A-Z]{3,5}$', prefix):
+        # 如果前缀含数字，必须符合特定番号格式：
+        # - 259LUXU / 200GANA 等「数字+字母」前缀；
+        # - C2305 等「单字母+四位数字」无码/流出前缀（后缀可为字母数字）。
+        if not (re.match(r'^\d{1,4}[A-Z]{3,5}$', prefix) or is_letter_digit_prefix):
             return False
     elif len(prefix) < 2 or len(prefix) > 6:
         return False
 
     # 5. 数字部分校验
-    clean_num_match = re.match(r'^\d+', num_str)
-    if not clean_num_match:
-        return False
-    num_val = int(clean_num_match.group(0))
-    num_len = len(clean_num_match.group(0))
-    
-    if num_val in BAD_YEARS:
-        return False
-    if num_val in BAD_RESOLUTIONS:
-        return False
-    if num_val in BAD_LUCKY_NUMBERS:
-        return False
-    if num_len > 6 or num_len < 2:
-        return False
+    if is_letter_digit_prefix:
+        # C2305-xxxx 的后缀不保证以数字开头（也可能整体是字母），
+        # 但前缀 C+四位数字本身已是强特征，只要求后缀至少 2 位。
+        if len(num_str) < 2:
+            return False
+    else:
+        clean_num_match = re.match(r'^\d+', num_str)
+        if not clean_num_match:
+            return False
+        num_val = int(clean_num_match.group(0))
+        num_len = len(clean_num_match.group(0))
+
+        if num_val in BAD_YEARS:
+            return False
+        if num_val in BAD_RESOLUTIONS:
+            return False
+        if num_val in BAD_LUCKY_NUMBERS:
+            return False
+        if num_len > 6 or num_len < 2:
+            return False
 
     # 6. 上下文校验：避免匹配网址/邮箱/社交账号
     lower_candidate = fanhao_candidate.lower()

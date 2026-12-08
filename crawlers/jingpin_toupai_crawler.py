@@ -17,7 +17,9 @@ logger = get_logger(__name__)
 class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMixin):
     default_end_page = 20
     default_workers = 8
-    _OLD_CLUSTER_CATEGORIES = {"2935277", "2965277", "2975277"}
+    # 站点 2026-12 改版后旧分类 ID 全部失效，旧集群域名 pms.532862.xyz
+    # 不再提供可用的列表接口，这里只保留当前可用的新集群域名。
+    _OLD_CLUSTER_CATEGORIES = set()
 
     def __init__(self, db_manager):
         super().__init__(db_manager, "jingpin_toupai")
@@ -26,25 +28,22 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
             "rjt.259298.com",
             "jdb.935283.com",
             "scb.868362.com",
-            "pms.532862.xyz",
         ]
-        self.main_domain = "https://www.532862.xyz"
+        self.main_domain = "https://rjt.259298.com"
         self.domain_pattern = r'([a-z0-9]{2,10}\.\d{5,7}\.[a-z]{2,4})'
         self.current_domain_idx = 0
         self.base_domain = f"https://{self.domains[self.current_domain_idx]}"
-        self.list_url_template = "{base}/list/{cat}-{page}.html"
-        self.base_list_url = f"{self.base_domain}/list/{{cat}}-{{page}}.html"
-        self.current_class = "19920497"
+        # 新版接口：/list.php?id={cat}&page={page}；旧的 /list/{cat}-{page}.html
+        # 会返回「栏目ID错误」提示页，导致列表页请求判定为失败并熔断。
+        self.list_url_template = "{base}/list.php?id={cat}&page={page}"
+        self.base_list_url = f"{self.base_domain}/list.php?id={{cat}}&page={{page}}"
+        self.current_class = "10016"
         self.max_consecutive_existing = 15  # 连续抓到历史数据时早停
         self.category_map = {
-            # 新版统一集群分类 (rjt.259298.com, jdb.935283.com, scb.868362.com)
-            "19920497": "国产", 
-            "19950497": "欧美", 
-            "19960497": "国产",
-            # 旧版独立站分类 (pms.532862.xyz 兼容)
-            "2935277": "国产", 
-            "2965277": "欧美", 
-            "2975277": "国产",
+            # 2026-12 新版统一集群分类 ID（均返回 torrent.php 磁力条目）
+            "10016": "国产",
+            "40016": "欧美",
+            "50016": "国产",
         }
         
         # 域名冷却机制
@@ -82,17 +81,21 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
                     r.encoding = 'utf-8'
                     if r.status_code == 200:
                         decrypted = self.decrypt_html(r.text)
-                        if decrypted:
-                            if "正在检测" in decrypted or "页面跳转中" in decrypted:
-                                if self._update_domains_from_redirect(decrypted):
-                                    self.log.info("[+] 检测到解密跳转线路更新，重新拉取列表页...")
-                                    url = self._format_list_url(self.current_class, page_num)
-                                    continue
-                                # 域名刷新失败时绝不能把拦截页当正常列表页返回，
-                                # 否则 parse_list_page 会解析为空并连续触发熔断。
-                                self.log.warning("[-] 列表页为跳转拦截页且未能刷新域名，丢弃本次响应")
-                            else:
-                                return decrypted
+                        # 跳转页可能是加密的（解密后可见标记），也可能直接是
+                        # 明文 HTML；两种形态都要先尝试刷新域名，不能只检查
+                        # 解密成功的结果。
+                        invalid_markers = ("正在检测", "页面跳转中", "栏目ID错误", "页面未找到")
+                        content_to_check = decrypted or r.text
+                        if content_to_check and any(m in content_to_check for m in invalid_markers):
+                            if self._update_domains_from_redirect(content_to_check):
+                                self.log.info("[+] 检测到跳转线路更新，重新拉取列表页...")
+                                url = self._format_list_url(self.current_class, page_num)
+                                continue
+                            # 域名刷新失败时绝不能把拦截页当正常列表页返回，
+                            # 否则 parse_list_page 会解析为空并连续触发熔断。
+                            self.log.warning("[-] 列表页为跳转拦截页且未能刷新域名，丢弃本次响应")
+                        elif decrypted:
+                            return decrypted
                         else:
                             self.log.error("[-] 列表页解密失败")
                     else:
@@ -135,6 +138,10 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
             items = l_data.get('a') or []
             parsed_items = []
             for item in items:
+                # 接口数组中偶尔混入 null/字符串，单条脏数据不能让整页
+                # 正常条目一起被外层 except 丢弃。
+                if not isinstance(item, dict):
+                    continue
                 href = item.get('url', '')
                 if href:
                     full_url = urljoin(self.base_domain, href)
@@ -175,7 +182,19 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
                 r.encoding = 'utf-8'
                 if r.status_code == 200:
                     html_text = self.decrypt_html(r.text)
-                    if html_text:
+                    invalid_markers = ("正在检测", "页面跳转中", "栏目ID错误", "页面未找到")
+                    content_to_check = html_text or r.text
+                    if content_to_check and any(m in content_to_check for m in invalid_markers):
+                        # 详情页同样可能返回 200 的反爬跳转页，刷新域名后
+                        # 重新请求当前详情页，绝不能把拦截页当详情 JSON 解析。
+                        if self._update_domains_from_redirect(content_to_check):
+                            current_netloc = urlparse(self.base_domain).netloc
+                            sub_url = urlunparse(parsed._replace(netloc=current_netloc))
+                            html_text = None
+                            continue
+                        self.log.warning("[-] 详情页为跳转拦截页且未能刷新域名，丢弃本次响应")
+                        html_text = None
+                    elif html_text:
                         break
                 elif r.status_code == 404 and len(self.domains) > 1:
                     # 若当前域名返回 404，尝试切换其它域名重试该详情页
@@ -217,6 +236,9 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
             
             # 该网站的 "tm" 字段就是其解密出来的磁力链接
             resource_link = str(data.get('tm') or '').strip()
+            if not resource_link:
+                self.log.error("[%s] 详情页缺少磁力链接，跳过该条记录: %s", idx, sub_url)
+                return False, None
             size = str(data.get('ts') or '').strip()
             res_format = str(data.get('tr') or '').strip()
             category = self.category_map.get(self.current_class, '自拍')
@@ -275,23 +297,20 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
             return False, None
 
     def get_categories(self):
-        """返回要爬取的分类列表，根据当前主域名自适应匹配分类 ID"""
-        if "532862.xyz" in self.base_domain:
-            return ["2935277", "2965277", "2975277"]
-        return ["19920497", "19950497", "19960497"]
+        """返回站点改版后仍可用的分类 ID（旧 ID 已全部失效）。"""
+        return ["10016", "40016", "50016"]
 
     def _domain_matches_current_cluster(self, domain: str) -> bool:
-        """判断域名是否属于当前分类 ID 所用的新旧集群。"""
-        is_old_domain = "532862.xyz" in domain
-        is_old_category = self.current_class in self._OLD_CLUSTER_CATEGORIES
-        return is_old_domain == is_old_category
+        """新分类 ID 只在新集群域名有效，旧域名 532862.xyz 一律跳过。"""
+        return self._is_domain_allowed(domain)
+
+    @staticmethod
+    def _is_domain_allowed(domain: str) -> bool:
+        """缓存中的旧集群域名在站点改版后已失效，加载时直接过滤。"""
+        return "532862.xyz" not in domain
 
     def _rotate_domain(self):
-        """域名轮换时只允许切换到与当前分类 ID 同集群的域名。
-
-        新旧集群的分类 ID 不通用（例如用新集群 ID 请求旧站会 404），
-        因此普通轮换若切到另一集群必须继续轮换，直到回到同集群。
-        """
+        """域名轮换时只允许切换到与当前分类 ID 兼容的新集群域名。"""
         for _ in range(len(self.domains)):
             super()._rotate_domain()
             if self._domain_matches_current_cluster(self.base_domain):
@@ -299,19 +318,10 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
         self.log.warning("[!] 未找到与当前分类同集群的可用域名，保留当前域名继续尝试")
 
     def before_category_crawl(self, category):
-        """爬取分类前的准备工作"""
+        """爬取分类前的准备工作：确保所有新分类都在新集群域名下。"""
         self.current_class = category
-        # 若切换到 532862.xyz 分类，确保 base_domain 兼容
-        if category in ["2935277", "2965277", "2975277"] and "532862.xyz" not in self.base_domain:
-            for idx, dom in enumerate(self.domains):
-                if "532862.xyz" in dom:
-                    self._update_base_domain(idx)
-                    break
-        elif category in ["19920497", "19950497", "19960497"] and "532862.xyz" in self.base_domain:
-            for idx, dom in enumerate(self.domains):
-                if "532862.xyz" not in dom:
-                    self._update_base_domain(idx)
-                    break
+        if "532862.xyz" in self.base_domain:
+            self._update_base_domain(0)
 
     def run(self, is_test=False, start_page=1, end_page=1, max_workers=None, **kwargs):
         """爬虫流程入口，使用基类的多板块爬取逻辑"""

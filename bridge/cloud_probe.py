@@ -138,8 +138,13 @@ def probe_dynamodb() -> Dict[str, Any]:
                 retries={"max_attempts": 1, "mode": "standard"},
             ),
         )
-        response = client.list_tables(Limit=20)
-        tables = response.get("TableNames", [])
+        # ListTables 单次最多 100 张表；必须翻页才能可靠判断目标表是否存在。
+        paginator = client.get_paginator("list_tables")
+        tables = [
+            name
+            for page in paginator.paginate()
+            for name in page.get("TableNames", [])
+        ]
         return {
             "ok": True,
             "table_count": len(tables),

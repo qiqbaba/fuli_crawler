@@ -102,6 +102,7 @@ class BaseCrawler:
         self.total_inserted_count = 0
         self.total_skipped_count = 0
         self.total_failed_pages = 0
+        self.total_failed_items = 0  # 详情页抓取失败条目数（区别于整页失败）
         self.total_crawled_pages = 0
         self.check_resource_link = False  # 是否额外检查 resource_link（磁力链接）去重，子类按需开启
         self.skip_japanese = True  # 是否跳过日语标题
@@ -243,9 +244,9 @@ class BaseCrawler:
             status = "circuit_break"
         elif self.failed_categories:
             status = "partial_success"
-        elif self.total_inserted_count == 0 and self.total_failed_pages > 0:
-            # 失败页数未达到熔断阈值（如单板块爬虫总页数不足 5 页）时，
-            # 也不能把零入库的全失败运行误报为 success。
+        elif self.total_inserted_count == 0 and (self.total_failed_pages > 0 or self.total_failed_items > 0):
+            # 失败页数未达到熔断阈值（如单板块爬虫总页数不足 5 页），
+            # 或只是详情页全部失败时，也不能把零入库运行误报为 success。
             status = "failed"
 
         summary_data = {
@@ -258,6 +259,7 @@ class BaseCrawler:
             "completed_categories": self.completed_categories,
             "total_crawled_pages": self.total_crawled_pages,
             "total_failed_pages": self.total_failed_pages,
+            "total_failed_items": self.total_failed_items,
             "total_inserted": self.total_inserted_count,
             "total_skipped": self.total_skipped_count,
             "duration": duration_str
@@ -716,7 +718,7 @@ class BaseCrawler:
         """板块结束时的末尾补救重试：对跳过的列表页与抓取失败的资源子页面再重试一次"""
         if self.circuit_breaker_tripped:
             self.log.warning("[*] 已触发熔断，跳过板块末尾补救重试，避免继续空转请求。")
-            return
+            return list(failed_list_pages), list(failed_subpage_items)
         cat_label = f"[{class_name}]" if class_name else f"[{self.source_name}]"
         
         # 1. 过滤已存在的资源项（避免重复抓取）
@@ -726,8 +728,9 @@ class BaseCrawler:
             failed_subpage_items = [item for item in failed_subpage_items if (item if isinstance(item, str) else item.get('url')) not in existing_urls]
 
         if not failed_list_pages and not failed_subpage_items:
-            return
+            return [], []
 
+        remaining_subpages = []
         from config import is_local_mode
         is_gha = not is_local_mode()
 
@@ -771,10 +774,12 @@ class BaseCrawler:
                 results = [r_dict[idx] for idx in sorted(r_dict.keys()) if r_dict.get(idx)]
                 if results:
                     ins_cnt, db_sk, _, _ = self._write_results_to_db(results, consecutive_count=0)
-                    self.total_inserted_count += ins_cnt
-                    self.total_skipped_count += (sk_cnt + db_sk)
                     self.log.info("%s ✅ 补救重试列表页第 %s 页成功入库 %s 条新记录", cat_label, page_num, ins_cnt)
                 self.db_manager.commit()
+                # 仅在 commit 成功后计数，避免回滚时虚报入库
+                if results:
+                    self.total_inserted_count += ins_cnt
+                    self.total_skipped_count += (sk_cnt + db_sk)
                 if page_num in failed_list_pages:
                     failed_list_pages.remove(page_num)
             except Exception as e:
@@ -806,13 +811,17 @@ class BaseCrawler:
                     results = [r_dict[idx] for idx in sorted(r_dict.keys()) if r_dict.get(idx)]
                     if results:
                         ins_cnt, db_sk, _, _ = self._write_results_to_db(results, consecutive_count=0)
-                        self.total_inserted_count += ins_cnt
-                        self.total_skipped_count += db_sk
                         self.log.info("%s ✅ 资源页面补救重试完成 → 成功补录 %s 条新记录", cat_label, ins_cnt)
                     if still_failed:
+                        remaining_subpages = list(still_failed)
                         self.log.warning("%s ⚠️ 补救重试后仍有 %s 条资源页面抓取失败", cat_label, len(still_failed))
                     self.db_manager.commit()
+                    # 仅在 commit 成功后计数，避免回滚时虚报入库
+                    if results:
+                        self.total_inserted_count += ins_cnt
+                        self.total_skipped_count += db_sk
                 except Exception as e:
+                    remaining_subpages = list(items_to_retry)
                     self.log.error("%s 资源页面补救重试异常: %s", cat_label, e)
                     try:
                         self.db_manager.rollback()
@@ -823,6 +832,8 @@ class BaseCrawler:
             print("::endgroup::", flush=True)
         else:
             self.log.info("%s ================= 板块末尾补救重试结束 =================\n", cat_label)
+
+        return failed_list_pages, remaining_subpages
 
     def _crawl_pages(self, start_page, end_page, max_workers, class_name=None):
         """
@@ -839,6 +850,9 @@ class BaseCrawler:
         empty_parse_pages = 0  # 本次循环中"解析为空"页数累计
         failed_list_pages = []  # 记录抓取/解析失败跳过的列表页
         failed_subpage_items = []  # 记录抓取失败的资源子页面项
+        first_failed_page = None  # 最早出现详情页失败的列表页，用于安全断点
+        successful_pages = 0  # 本板块成功解析出条目的页数
+        inserted_before = self.total_inserted_count
         from config import is_local_mode
         is_gha = not is_local_mode()
         early_break = False
@@ -885,6 +899,7 @@ class BaseCrawler:
                 # 成功获取并提取到有效项，重置连续失败计数器
                 consecutive_failed_pages = 0
                 self.total_crawled_pages += 1
+                successful_pages += 1
 
                 self.log.info("本页共解析到 %s 条记录。", len(raw_items))
 
@@ -928,6 +943,9 @@ class BaseCrawler:
                 )
                 if page_failed_items:
                     failed_subpage_items.extend(page_failed_items)
+                    self.total_failed_items += len(page_failed_items)
+                    if first_failed_page is None:
+                        first_failed_page = page_num
                 if subpage_early_stop:
                     early_stop_triggered = True
 
@@ -941,14 +959,19 @@ class BaseCrawler:
                     inserted_count = 0
                     db_skipped = 0
 
+                self.log.info("📄 页面 %s 完成 → ✅ 写入 %s 条 | ⏭️ 跳过 %s 条", page_num, inserted_count, skipped_count + db_skipped)
+                self.db_manager.commit()
+                # 仅在事务提交成功后累计，避免 commit 失败回滚时摘要虚报入库数。
                 self.total_inserted_count += inserted_count
                 self.total_skipped_count += (skipped_count + db_skipped)
 
-                self.log.info("📄 页面 %s 完成 → ✅ 写入 %s 条 | ⏭️ 跳过 %s 条", page_num, inserted_count, skipped_count + db_skipped)
-                self.db_manager.commit()
-
                 if class_name is not None:
-                    self._save_page_state(class_name, page_num + 1)
+                    safe_next = page_num + 1
+                    if failed_list_pages:
+                        safe_next = min(safe_next, min(failed_list_pages))
+                    if first_failed_page is not None:
+                        safe_next = min(safe_next, first_failed_page)
+                    self._save_page_state(class_name, safe_next)
 
                 if early_stop_triggered or self._check_early_stop_condition(consecutive_count, consecutive_subpage_count):
                     self.log.info("\n[任务结束] 爬虫已追溯到历史抓取位置，安全退出翻页循环。")
@@ -977,10 +1000,40 @@ class BaseCrawler:
                     print("::endgroup::", flush=True)
         
         # 板块末尾补救重试：对跳过的列表页与抓取失败的资源页面进行再次重试
-        self._retry_category_failed_items(failed_list_pages, failed_subpage_items, max_workers, class_name=class_name)
+        remaining_list_pages, remaining_subpages = self._retry_category_failed_items(
+            failed_list_pages, failed_subpage_items, max_workers, class_name=class_name
+        )
+
+        inserted_delta = self.total_inserted_count - inserted_before
+        # 多板块爬虫：若整个板块没有任何成功解析页、也没有任何入库，
+        # 且仍存在失败页/失败详情，则必须加入 failed_categories，
+        # 否则 run() 会把它误记为 completed_categories（小板块不足熔断阈值时必现）。
+        if (
+            class_name is not None
+            and is_multi_category
+            and successful_pages == 0
+            and inserted_delta == 0
+            and (remaining_list_pages or remaining_subpages)
+            and class_name not in self.failed_categories
+        ):
+            self.failed_categories.append(class_name)
+            if fetch_fail_pages:
+                reason_type = "network"
+            elif empty_parse_pages:
+                reason_type = "empty_parse"
+            else:
+                reason_type = "unknown"
+            self.failed_category_reasons[class_name] = reason_type
 
         if class_name is not None and not early_break:
-            self._save_page_state(class_name, end_page + 1)
+            # 断点不得越过最早未恢复的失败页/失败详情，否则 --resume 会永久漏抓。
+            if remaining_list_pages:
+                safe_next = min(remaining_list_pages)
+            elif first_failed_page is not None and remaining_subpages:
+                safe_next = first_failed_page
+            else:
+                safe_next = end_page + 1
+            self._save_page_state(class_name, safe_next)
 
     def _sleep_between_pages(self, no_pdf):
         """页面间延迟等待，降低被反爬检测的风险"""
@@ -1118,11 +1171,24 @@ class BaseCrawler:
                 all_states = {}
                 if resume:
                     all_states = self.db_manager.load_crawl_state(self.source_name) or {}
-                    if all_states.get("__all__", {}).get("completed", False):
-                        self.log.info("[*] 检测到 %s 已完成全部爬取，跳过所有板块", self.source_name)
-                        self.db_manager.clear_crawl_state(self.source_name)
-                        self.log.info("[+] 已清除完成标记，下次运行将重新爬取")
-                        return
+                    all_state = all_states.get("__all__", {})
+                    if all_state.get("completed", False):
+                        try:
+                            completed_until = int(all_state.get("page_num") or 0)
+                        except (TypeError, ValueError):
+                            completed_until = 0
+                        if completed_until > end_page:
+                            self.log.info("[*] 检测到 %s 已完成全部爬取 (至第 %s 页)，跳过所有板块",
+                                          self.source_name, completed_until - 1)
+                            self.db_manager.clear_crawl_state(self.source_name)
+                            self.log.info("[+] 已清除完成标记，下次运行将重新爬取")
+                            return
+                        # 本次请求的结束页更大，不能因为旧的完成标记直接跳过新页；
+                        # 各板块自身的断点状态会从上次结束页继续。
+                        self.log.info(
+                            "[*] %s 上次完成至第 %s 页，本次结束页 %s 更大，继续爬取新增页",
+                            self.source_name, max(completed_until - 1, 0), end_page
+                        )
 
                 skipped_completed = 0
                 crawled_any = False
@@ -1171,6 +1237,9 @@ class BaseCrawler:
 
                 if resume and skipped_completed == len(categories):
                     self.log.info("[*] 所有板块已完成，无需爬取")
+                    # 兼容旧版未记录完成页码的 __all__ 状态：本次请求范围
+                    # 已被各板块断点完全覆盖，补写 page_num 避免下次重复判断。
+                    self.db_manager.mark_source_completed(self.source_name, page_num=end_page + 1)
                     return
 
                 # ========== 板块级补救重试：对首轮被跳过的板块再尝试一次 ==========
@@ -1186,8 +1255,9 @@ class BaseCrawler:
                     self.circuit_breaker_reason = f"所有板块抓取均失败 ({', '.join(self.failed_categories)})"
 
                 if not is_test and resume and not self.circuit_breaker_tripped and not self.failed_categories:
-                    self.db_manager.mark_source_completed(self.source_name)
-                    self.log.info("[+] %s 所有板块爬取完成，已标记完成状态", self.source_name)
+                    self.db_manager.mark_source_completed(self.source_name, page_num=end_page + 1)
+                    self.log.info("[+] %s 所有板块爬取完成，已标记完成状态 (至第 %s 页)",
+                                  self.source_name, end_page)
             else:
                 # 单板块爬取模式：同样支持断点续爬（使用独立状态键，避免与多板块的板块名冲突）
                 single_state_key = "__single__"
@@ -1580,6 +1650,10 @@ class DomainRotationMixin:
                     import re
                     pattern = getattr(self, "domain_pattern", r'([a-z0-9]{2,10}\.\d{5,7}\.[a-z]{2,4})')
                     valid = [d for d in cached if re.search(pattern, d)]
+                    # 子类可定义 _is_domain_allowed 过滤已失效的旧域名，
+                    # 避免历史缓存把站点改版前的线路重新带回可用列表。
+                    if hasattr(self, "_is_domain_allowed"):
+                        valid = [d for d in valid if self._is_domain_allowed(d)]
                     if valid:
                         with self._domain_lock:
                             # 去重并保留顺序
@@ -2468,10 +2542,22 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
             self.log.error("[%s] ❌ 详情页未找到磁力链接: %s", idx, original_url)
             return False, None
 
-        if not size_val or not res_format:
+        if (
+            not size_val
+            or not res_format
+            or not re.match(r'^\d{4}-\d{2}-\d{2}', str(date_str or "").strip())
+        ):
             d_str, s_val, r_fmt = self._extract_detail_metadata(detail_html, raw_item)
-            if not date_str and d_str:
-                date_str = d_str
+            # 列表页日期常只有 MM-DD，详情页若解析出完整 YYYY-MM-DD，
+            # 应优先采用完整日期，避免跨年抓取时年份推断错误。
+            if d_str:
+                d_full = str(d_str).strip()
+                d_current = str(date_str or "").strip()
+                if d_full and (
+                    not re.match(r'^\d{4}-\d{2}-\d{2}', d_current)
+                    and re.match(r'^\d{4}-\d{2}-\d{2}', d_full)
+                ):
+                    date_str = d_full
             if not size_val and s_val:
                 size_val = s_val
             if not res_format and r_fmt:

@@ -87,7 +87,13 @@ class DatangCrawler(DecryptSiteBaseCrawler):
 
     def _is_valid_detail_page(self, html):
         """判断 Playwright 兜底时详情页是否有效"""
-        return "var __data__" in html or "magnet:?" in html or "video-description" in html or "class=\"video-description\"" in html
+        # 复用基类对 download.php / 【发布时间】 / 【影片格式】 等通用
+        # 有效标记的判定，再补充本站点专属结构。
+        return (
+            super()._is_valid_detail_page(html)
+            or "video-description" in html
+            or 'class="video-description"' in html
+        )
 
     def _should_rewrite_url(self, netloc):
         """包含旧域名 685835.xyz 的 URL 重写判断"""

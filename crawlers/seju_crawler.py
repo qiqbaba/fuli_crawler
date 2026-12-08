@@ -1,3 +1,4 @@
+import re
 import threading
 import time
 import random
@@ -107,7 +108,7 @@ class SejuCrawler(PlaywrightBaseCrawler):
                 if manager:
                     proxy_url = manager._thread_proxy_map.get(threading.get_ident())
                     if proxy_url:
-                        manager.report_failure(proxy_url)
+                        manager.report_failure(proxy_url, source=self.source_name)
             self._destroy_thread_resources()
             return None
 
@@ -210,7 +211,7 @@ class SejuCrawler(PlaywrightBaseCrawler):
                     if manager:
                         proxy_url = manager._thread_proxy_map.get(threading.get_ident())
                         if proxy_url:
-                            manager.report_failure(proxy_url)
+                            manager.report_failure(proxy_url, source=self.source_name)
         
         # 所有重试均失败
         self.log.error("[-] 子页面 %s 抓取失败（%s 次重试均已耗尽）: %s", sub_url, max_retries, last_err)
@@ -248,9 +249,18 @@ class SejuCrawler(PlaywrightBaseCrawler):
             if meta_spans:
                 for span in meta_spans:
                     text = span.get_text().strip()
-                    if text and not text.isdigit() and "小时" not in text and "天" not in text and "Сʱ" not in text:
-                        category = text
-                        break
+                    if not text or text.isdigit():
+                        continue
+                    # meta 区可能混入绝对日期、相对时间、浏览量等，不能把
+                    # 第一个非纯数字 span 直接当分类。
+                    if re.search(r'\d{4}[-/年]\d{1,2}[-/月]\d{1,2}', text):
+                        continue
+                    if re.search(r'\d+\s*(小时|分钟|天|秒|前)', text) or "Сʱ" in text:
+                        continue
+                    if text in ("昨天", "前天", "今天", "刚刚"):
+                        continue
+                    category = text
+                    break
 
             content_div = soup.select_one('article.article-content')
             p_texts = []

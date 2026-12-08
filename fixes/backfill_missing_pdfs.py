@@ -295,8 +295,19 @@ class PDFBackfiller:
                     future.result()
                 except Exception as e:
                     logger.error("[-] 线程池任务未捕获异常: %s", e)
+            # Playwright 资源只能在创建它的线程内销毁，必须让各 worker
+            # 自行清理；主线程跨线程调用会失败并留下 Chromium 驱动进程。
+            clean_futures = [
+                executor.submit(browser_factory.destroy_thread_resources)
+                for _ in range(self.max_workers * 2)
+            ]
+            for future in clean_futures:
+                try:
+                    future.result()
+                except Exception as e:
+                    logger.warning("[-] 工作线程清理浏览器资源异常: %s", e)
 
-        # 清理所有线程的浏览器实例
+        # 兜底清理主线程资源
         try:
             browser_factory.destroy_all_resources()
         except Exception as e:

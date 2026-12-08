@@ -75,7 +75,7 @@ def records(
     pdf_filter: str = "全部",
     fix_filter: str = "全部",
     sort_by: str = "最新入库 (ID)",
-    page: int = Query(1, ge=1),
+    page: int = Query(1, ge=1, le=100000),
     page_size: int = Query(20, ge=1, le=100),
 ) -> Dict[str, Any]:
     return db.query_records(

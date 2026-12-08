@@ -161,7 +161,7 @@ class DashenCrawler(DecryptSiteBaseCrawler):
 
     def _is_valid_detail_page(self, html):
         """判断 Playwright 兜底时详情页是否有效"""
-        return "var __data__" in html or "magnet:?" in html or "【发布时间】" in html or "【影片大小】" in html or "download.php" in html
+        return super()._is_valid_detail_page(html) or "【影片大小】" in html
 
     def _should_rewrite_url(self, netloc):
         """判断是否应使用当前域名重写 URL"""
@@ -308,7 +308,13 @@ class DashenCrawler(DecryptSiteBaseCrawler):
             if dec_title:
                 title = dec_title
 
-        # 2. 如果新版未提取到磁力，兼容旧版详情页：从详情页提取下载跳转链接并请求获取磁力
+        # 2. 如果新版未提取到磁力，兼容旧版详情页：先直接扫描
+        #    magnet:? 链接（新版布局/旧版明文都可能直接内嵌），再走下载跳转页。
+        if not magnet_link:
+            mag_match = re.search(r'magnet:\?[^\s\'"<>]+', detail_html, re.IGNORECASE)
+            if mag_match:
+                magnet_link = mag_match.group(0)
+
         if not magnet_link:
             download_match = re.search(r'href=["\'](/download\.php\?[^"\']+)["\']', detail_html)
             if download_match:
@@ -316,8 +322,16 @@ class DashenCrawler(DecryptSiteBaseCrawler):
                 magnet_link = self._fetch_magnet_from_download_page(download_url, url)
 
             date_str_old, size_val_old, res_format_old = self._extract_detail_metadata(detail_html, raw_item)
-            if not date_str and date_str_old:
-                date_str = date_str_old
+            # 列表页日期常常只有 MM-DD；详情页若解析出完整 YYYY-MM-DD，
+            # 应优先采用以修正跨年推断错误（与基类逻辑保持一致）。
+            if date_str_old:
+                d_old = str(date_str_old).strip()
+                d_current = str(date_str or "").strip()
+                if (
+                    re.match(r'^\d{4}-\d{2}-\d{2}', d_old)
+                    and not re.match(r'^\d{4}-\d{2}-\d{2}', d_current)
+                ):
+                    date_str = d_old
             if not size_val and size_val_old:
                 size_val = size_val_old
             if not res_format and res_format_old:

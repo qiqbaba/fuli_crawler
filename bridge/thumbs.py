@@ -31,7 +31,12 @@ def resolve_for_request(raw_path: str) -> Optional[str]:
     if not real.lower().endswith(".pdf"):
         return None
     for root in _ALLOWED_ROOTS:
-        if real == root or real.startswith(root + os.sep):
+        if real == root:
+            return resolved
+        # 盘符根（如 E:\）已自带尾部分隔符，直接 + os.sep 会得到 E:\\，
+        # 导致该根下所有文件都被判为不在白名单。
+        prefix = root if root.endswith(os.sep) else root + os.sep
+        if real.startswith(prefix):
             return resolved
     return None
 

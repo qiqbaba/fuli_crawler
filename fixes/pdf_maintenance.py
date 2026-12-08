@@ -448,14 +448,22 @@ def run_check_dates(args):
 
     for filename, full_path in pdf_files:
         fn_date, fn_title_part = parse_filename(filename)
-        fn_clean_title = clean_title_suffix(fn_title_part)
+        # PDFGenerator 会在标题后追加 _{source}；标题匹配前必须剥离，
+        # 否则 pdf_path 为空的历史记录永远无法被日期审计报告命中。
+        match_title = fn_title_part
+        if match_title:
+            for src in sorted(KNOWN_SOURCES, key=len, reverse=True):
+                if match_title.lower().endswith(f"_{src}"):
+                    match_title = match_title[:-len(src) - 1]
+                    break
+        fn_clean_title = clean_title_suffix(match_title)
         matched_records = []
 
         if filename.lower() in db_by_pdf_filename:
             matched_records = db_by_pdf_filename[filename.lower()]
         if not matched_records:
-            if fn_title_part in db_by_title:
-                matched_records = db_by_title[fn_title_part]
+            if match_title in db_by_title:
+                matched_records = db_by_title[match_title]
             elif fn_clean_title in db_by_title:
                 matched_records = db_by_title[fn_clean_title]
         if not matched_records:
@@ -936,6 +944,11 @@ def _pdf_file_exists(pdf_path: str) -> bool:
     candidates.append(os.path.join(PDF_BASE_DIR, normalized))
     if normalized.startswith("pdf/"):
         candidates.append(os.path.join(PDF_BASE_DIR, normalized[4:]))
+    # 历史本地产物可能落在项目内 pdf/ 目录（config.PDF_BASE_DIR 指向外部盘时尤其如此），
+    # 只查 PDF_BASE_DIR 会把实际存在的文件误判为缺失，进而触发 clean-missing 误删。
+    candidates.append(os.path.join(PROJECT_ROOT, normalized))
+    if not normalized.startswith("pdf/"):
+        candidates.append(os.path.join(PROJECT_ROOT, "pdf", normalized))
     return any(os.path.exists(p) for p in candidates)
 
 
@@ -1275,14 +1288,18 @@ class MissingPDFDownloader:
 
             if is_404:
                 pdf_rel = ""
+                # 使用 with sqlite3.connect(...) 只管理事务，不会关闭连接；
+                # 404 记录多时会累积句柄，Windows 下会占用数据库文件。
+                chk_conn = sqlite3.connect(self.db_path)
                 try:
-                    with sqlite3.connect(self.db_path) as chk_conn:
-                        row = chk_conn.execute(
-                            "SELECT pdf_path FROM resources WHERE id = ?", (r_id,)
-                        ).fetchone()
-                        pdf_rel = (row[0] if row else "") or ""
+                    row = chk_conn.execute(
+                        "SELECT pdf_path FROM resources WHERE id = ?", (r_id,)
+                    ).fetchone()
+                    pdf_rel = (row[0] if row else "") or ""
                 except Exception:
                     pdf_rel = ""
+                finally:
+                    chk_conn.close()
                 if _pdf_file_exists(pdf_rel):
                     item_status = f"[-] 页面 404，但本地 PDF 仍存在，已保留 pdf_path ID={r_id} 来源={source}"
                 elif self._db_update("UPDATE resources SET pdf_path = '' WHERE id = ?", (r_id,)):
@@ -1359,10 +1376,30 @@ class MissingPDFDownloader:
         self.start_time = time.time()
         self.update_progress_file("准备就绪")
 
-        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
-            futures = [executor.submit(self.process_single_record, rec) for rec in missing_records]
-            for _ in as_completed(futures):
-                pass
+        try:
+            with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+                futures = [executor.submit(self.process_single_record, rec) for rec in missing_records]
+                for _ in as_completed(futures):
+                    pass
+                # Playwright 对象只能在创建它的线程内清理。主线程直接调用
+                # destroy_all_resources 会被 "cannot switch to a different
+                # thread" 拒绝，工作线程的驱动进程仍然残留。这里把清理任务
+                # 提交回线程池，确保每个 worker 线程自行释放资源。
+                clean_futures = [
+                    executor.submit(browser_factory.destroy_thread_resources)
+                    for _ in range(self.max_workers * 2)
+                ]
+                for fut in clean_futures:
+                    try:
+                        fut.result()
+                    except Exception:
+                        pass
+        finally:
+            # 兜底清理主线程/未及清理的记录（跨线程部分会安全失败）。
+            try:
+                browser_factory.destroy_all_resources()
+            except Exception as e:
+                print(f"[-] 清理浏览器资源异常: {e}", flush=True)
 
         total_time = time.time() - self.start_time
         print("\n" + "=" * 60, flush=True)
@@ -1404,8 +1441,17 @@ def run_rebuild(args):
 
     print("[*] 正在扫描 PDF 物理文件...")
     phys_files = set()
-    if os.path.exists(base_dir):
-        for root, dirs, files in os.walk(base_dir):
+    pdf_roots = [base_dir]
+    project_pdf_dir = os.path.join(PROJECT_ROOT, "pdf")
+    if (
+        os.path.isdir(project_pdf_dir)
+        and os.path.normcase(os.path.abspath(project_pdf_dir)) != os.path.normcase(os.path.abspath(base_dir))
+    ):
+        pdf_roots.append(os.path.abspath(project_pdf_dir))
+    for scan_root in pdf_roots:
+        if not os.path.exists(scan_root):
+            continue
+        for root, dirs, files in os.walk(scan_root):
             for f in files:
                 if f.lower().endswith(".pdf"):
                     phys_files.add(os.path.abspath(os.path.join(root, f)).lower())
@@ -1426,8 +1472,11 @@ def run_rebuild(args):
         # 数据库相对路径以 pdf/ 开头，而 PDF_BASE_DIR 本身就是 PDF 根目录，
         # 需要先剥离前缀再拼接，否则会把全部记录误判为物理缺失。
         rel_under_base = rel_path[4:] if rel_path.startswith("pdf/") else rel_path
-        norm_abs_path = os.path.abspath(os.path.join(base_dir, rel_under_base))
-        if norm_abs_path.lower() in phys_files:
+        candidate_abs = [
+            os.path.abspath(os.path.join(scan_root, rel_under_base)).lower()
+            for scan_root in pdf_roots
+        ]
+        if any(p in phys_files for p in candidate_abs):
             if pdf_path != rel_path:
                 needs_update_to_relative.append((r_id, rel_path))
         else:
@@ -1796,51 +1845,73 @@ def _restore_orphans_from_root(db_path, pdf_base, args):
 
     for filename, full_path in root_pdfs:
         # 尝试从文件名解析日期
-        fn_date, fn_title = parse_filename(filename)
+        fn_date, raw_title = parse_filename(filename)
+        fn_title = raw_title
+        # PDFGenerator 会在标题后追加 _{source}；匹配数据库 title 前必须剥离，
+        # 否则 Unknown_Date_xxx_seju.pdf 这类文件永远无法按标题自动归位。
+        # raw_title 保留来源后缀，用于生成新的规范化文件名。
+        if fn_title:
+            for src in sorted(KNOWN_SOURCES, key=len, reverse=True):
+                if fn_title.lower().endswith(f"_{src}"):
+                    fn_title = fn_title[:-len(src) - 1]
+                    break
         clean_title = clean_title_suffix(fn_title) if fn_title else None
 
         target_year = None
         target_date = None
 
+        # 先查数据库关联：pdf_path 文件名精确匹配最可靠，其次按标题匹配。
+        filename_rows = db_by_filename.get(filename.lower(), [])
+        matched_records = filename_rows
+        if not matched_records and fn_title:
+            if fn_title in db_by_title:
+                matched_records = db_by_title[fn_title]
+            elif clean_title and clean_title in db_by_title:
+                matched_records = db_by_title[clean_title]
+
         if fn_date and date_regex.match(fn_date):
-            # 文件名已有日期，直接使用
+            # 文件名已有日期，优先保留文件名日期
             target_date = fn_date
             target_year = fn_date.split('-')[0]
-        else:
-            # 尝试从数据库查找
-            matched_records = []
 
-            # 按文件名匹配
-            if filename.lower() in db_by_filename:
-                matched_records = db_by_filename[filename.lower()]
-
-            # 按标题匹配
-            if not matched_records and fn_title:
-                if fn_title in db_by_title:
-                    matched_records = db_by_title[fn_title]
-                elif clean_title and clean_title in db_by_title:
-                    matched_records = db_by_title[clean_title]
-
-            if matched_records:
-                # 取第一个有有效日期的记录
-                for r in matched_records:
-                    _, _, pub_time, _ = r
-                    if pub_time and date_regex.match(pub_time):
-                        target_date = pub_time
-                        target_year = pub_time.split('-')[0]
+        if matched_records:
+            for r in matched_records:
+                pub_time = r[2]
+                if pub_time and date_regex.match(str(pub_time)):
+                    if not target_date:
+                        target_date = str(pub_time)
+                    if not target_year:
+                        target_year = str(pub_time).split('-')[0]
+                    if target_year and target_date:
                         break
-                if not target_year and matched_records:
-                    _, _, pub_time, _ = matched_records[0]
-                    if pub_time and date_regex.match(pub_time):
-                        target_date = pub_time
-                        target_year = pub_time.split('-')[0]
+
+        # 只有能确定数据库归属的文件才允许移动：
+        # - pdf_path 已指向该文件名（移动后同步 pdf_path）；
+        # - 或标题唯一匹配到一条 pdf_path 为空的记录（移动后回填关联）。
+        # 无任何数据库关联的文件必须留在根目录，否则下一轮「隔离」会把它
+        # 再次移回根目录，形成「归位/隔离」无限循环。
+        restore_ids = [row[0] for row in filename_rows]
+        if not restore_ids and len(matched_records) == 1:
+            only_row = matched_records[0]
+            if not (only_row[3] or "").strip():
+                restore_ids = [only_row[0]]
+
+        if not restore_ids:
+            if fn_date == "Unknown_Date":
+                skipped.append((filename, "文件中日期为 Unknown_Date，且数据库无对应记录"))
+                no_match.append((filename, "文件中日期为 Unknown_Date，且数据库无对应记录"))
+            elif target_year and target_year.isdigit():
+                no_match.append((filename, "数据库无对应记录，保留在根目录等待关联"))
+            else:
+                no_match.append((filename, "无法从文件名或数据库确定日期"))
+            continue
 
         if target_year and target_year.isdigit():
             year_dir = os.path.join(pdf_base, target_year)
             new_filename = filename
-            if fn_date is None and target_date:
-                # 文件名没有日期前缀，加上
-                new_filename = f"{target_date}_{fn_title or filename[:-4]}.pdf"
+            if (not fn_date or fn_date == "Unknown_Date") and target_date:
+                # 文件名没有有效日期前缀（含 Unknown_Date），补上数据库日期
+                new_filename = f"{target_date}_{raw_title or filename[:-4]}.pdf"
             dst_path = os.path.join(year_dir, new_filename)
             # 避免重名
             if os.path.exists(dst_path):
@@ -1849,9 +1920,6 @@ def _restore_orphans_from_root(db_path, pdf_base, args):
                 while os.path.exists(dst_path):
                     dst_path = os.path.join(year_dir, f"{name}_{counter}{ext}")
                     counter += 1
-            # 记录当前文件名对应的数据库记录，移动后必须同步 pdf_path，
-            # 否则文件被移走而库里仍指向 pdf/<旧文件名>，形成断链。
-            restore_ids = [row[0] for row in db_by_filename.get(filename.lower(), [])]
             restore_plans.append((full_path, dst_path, filename, target_year, restore_ids))
         elif fn_date == "Unknown_Date":
             skipped.append((filename, "文件中日期为 Unknown_Date，无法确定年份"))

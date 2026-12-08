@@ -39,6 +39,11 @@ def _extract_video_photo_count(text, filter_small_p_without_v=False):
 
     return "/".join(valid_v + valid_p)
 
+_BAD_RESOLUTIONS = {240, 360, 480, 540, 576, 720, 1080, 1440, 2160, 3840, 4320}
+_BAD_YEARS = set(range(1990, 2035))
+_SIZE_PATTERN = re.compile(r'^\d+(?:\.\d+)?\s*(?:[KMGT]B?|B)$', re.IGNORECASE)
+
+
 def parse_title(title):
     """从标题中提取文件大小 size 和资源形式 resource_format"""
     if not title:
@@ -55,16 +60,34 @@ def parse_title(title):
         parts = bracket_content.split('/')
         for part in parts:
             part = part.strip()
+            if not part:
+                continue
+            upper = part.upper()
             # 视频 (e.g. 16V) 或者 图片 (e.g. 1077P)
             if re.match(r'^\d+[Vv]$', part):
-                formats.append(part.upper())
+                formats.append(upper)
             elif re.match(r'^\d+[Pp]$', part):
-                formats.append(part.upper())
-            elif re.match(r'^\d+(?:\.\d+)?\s*(?:[a-zA-Z]+)?$', part):
-                size_val = part.upper()
-            else:
-                if not size_val and not any(c in part.upper() for c in ['V', 'P']):
-                    size_val = part
+                # 720P/1080P/2160P 等是分辨率标签，不是图片张数
+                if int(part[:-1]) in _BAD_RESOLUTIONS:
+                    continue
+                formats.append(upper)
+            elif re.match(r'^\d+[Kk]$', part):
+                # 4K/8K 等画质标签，不是文件大小
+                continue
+            elif _SIZE_PATTERN.match(part):
+                size_val = upper
+            elif re.match(r'^\d+(?:\.\d+)?$', part):
+                # 纯数字只有在既不是年份也不是常见分辨率时才当作大小，
+                # 避免把 [2024]/[1080] 这类标签写成文件大小。超长数字
+                # 直接跳过，防止 float/int 转换溢出中断整条解析。
+                try:
+                    numeric = int(float(part))
+                except (ValueError, OverflowError):
+                    continue
+                if numeric not in _BAD_YEARS and numeric not in _BAD_RESOLUTIONS:
+                    size_val = upper
+            # 其余方括号内容（中文字幕、无码、日期、标签等）一律忽略；
+            # 旧实现会把最后一个任意标签当作 size，覆盖链接中的真实大小。
     else:
         # 2. 如果没有方括号，通过正则匹配标题中的特定元数据
         vp_format = _extract_video_photo_count(title, filter_small_p_without_v=True)

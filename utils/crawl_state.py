@@ -49,16 +49,18 @@ class SqliteCrawlStateService:
             self.cursor.execute("DELETE FROM crawl_state WHERE source = ?", (source,))
             self.conn.commit()
 
-    def mark_source_completed(self, source):
-        """将指定爬虫标记为完全完成（在所有板块都完成后调用）"""
+    def mark_source_completed(self, source, page_num=None):
+        """将指定爬虫标记为完全完成（记录本次完成的结束页，供续爬判断范围）"""
+        page_value = int(page_num) if page_num is not None else 0
         with self.lock:
             self.cursor.execute('''
                 INSERT INTO crawl_state (source, class_name, page_num, completed, updated_at)
-                VALUES (?, '__all__', 0, 1, datetime('now'))
+                VALUES (?, '__all__', ?, 1, datetime('now'))
                 ON CONFLICT(source, class_name) DO UPDATE SET
+                    page_num=excluded.page_num,
                     completed=1,
                     updated_at=datetime('now')
-            ''', (source,))
+            ''', (source, page_value))
             self.conn.commit()
 
     def is_source_completed(self, source):
@@ -181,13 +183,13 @@ class SupabaseCrawlStateService:
         except Exception as e:
             logger.error("[-] Supabase clear_crawl_state 失败: %s", e)
 
-    def mark_source_completed(self, source):
-        """将指定爬虫标记为完全完成"""
+    def mark_source_completed(self, source, page_num=None):
+        """将指定爬虫标记为完全完成（记录本次完成的结束页，供续爬判断范围）"""
         try:
             record = {
                 "source": source,
                 "class_name": "__all__",
-                "page_num": 0,
+                "page_num": int(page_num) if page_num is not None else 0,
                 "completed": True,
                 "updated_at": datetime.now(timezone.utc).isoformat()
             }

@@ -107,6 +107,12 @@ def merge_summaries(
                 status = "🔴 **已熔断**"
                 reason = s.get("circuit_break_reason") or "网络超时或连续失败熔断"
                 rsn = f"⚠️ {reason}"
+            elif status_str == "failed":
+                status = "🔴 **失败**"
+                failed_total = (
+                    s.get("total_failed_pages", 0) + s.get("total_failed_items", 0)
+                )
+                rsn = f"⚠️ 零入库且存在 {failed_total} 个失败/空页或失败详情"
             elif failed_cats or status_str == "partial_success":
                 status = "🟡 **部分完成**"
                 failed_reasons = s.get("failed_category_reasons", {}) or {}

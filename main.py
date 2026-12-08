@@ -389,6 +389,24 @@ def main():
                     logger.critical("🚨 [爬虫熔断退出] 爬虫 [%s] 触发连续失败熔断: %s", args.crawler, getattr(crawler, 'circuit_breaker_reason', ''))
                     logger.critical("!" * 60)
                     exit_code = 1
+                elif (
+                    getattr(crawler, 'total_inserted_count', 0) == 0
+                    and (
+                        getattr(crawler, 'total_failed_pages', 0) > 0
+                        or getattr(crawler, 'total_failed_items', 0) > 0
+                    )
+                ):
+                    # 失败页数未达到熔断阈值时，零入库仍必须非零退出，
+                    # 否则 CI/任务摘要会把一次完全失败的运行显示为成功。
+                    logger.critical("\n" + "!" * 60)
+                    logger.critical(
+                        "🚨 [爬虫失败退出] 爬虫 [%s] 零入库 (失败/空页 %s 个, 失败详情 %s 条)",
+                        args.crawler,
+                        getattr(crawler, 'total_failed_pages', 0),
+                        getattr(crawler, 'total_failed_items', 0),
+                    )
+                    logger.critical("!" * 60)
+                    exit_code = 1
         else:
             # 中断时仅释放资源，跳过统计
             logger.info("[*] 正在释放数据库资源...")

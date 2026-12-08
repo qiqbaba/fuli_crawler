@@ -90,6 +90,7 @@ class ProxyPool:
 
     def _init_cache_db(self):
         """初始化 SQLite 缓存数据库表结构，使用 DELETE 模式确保数据直接落盘，便于 CI 缓存单文件"""
+        conn = None
         try:
             conn = sqlite3.connect(_PROXY_CACHE_DB, timeout=10)
             conn.execute("PRAGMA journal_mode=DELETE;")
@@ -120,9 +121,11 @@ class ProxyPool:
                 )
             ''')
             conn.commit()
-            conn.close()
         except Exception as e:
             logger.warning("初始化缓存数据库失败: %s", e)
+        finally:
+            if conn is not None:
+                conn.close()
 
     def _migrate_from_json_cache(self):
         """从旧的 JSON 缓存文件迁移数据到 SQLite"""
@@ -164,6 +167,7 @@ class ProxyPool:
         """从 SQLite 缓存加载已验证可用的代理列表"""
         if not os.path.exists(_PROXY_CACHE_DB):
             return
+        conn = None
         try:
             conn = sqlite3.connect(_PROXY_CACHE_DB, timeout=10)
             conn.row_factory = sqlite3.Row
@@ -217,12 +221,14 @@ class ProxyPool:
                     # 在 working 列表中永远不同步，按 source 分配代理失效。
                     self._working_proxies.append(p)
 
-            conn.close()
             logger.info("从缓存加载了 %s 个已验证可用的代理 (总候选代理 %s 个)", len(self._working_proxies), len(self._proxies))
         except Exception as e:
             logger.warning("加载缓存失败: %s", e)
             self._proxies = []
             self._working_proxies = []
+        finally:
+            if conn is not None:
+                conn.close()
 
     def _register_signal_handlers(self):
         """注册信号处理器，确保 Ctrl+C / SIGTERM 时保存缓存"""
@@ -774,25 +780,28 @@ class ProxyPool:
         # 先快速检查是否需要触发补给
         with self._lock:
             need_replenish = self._should_replenish(source, threshold=200)
+
+        # 锁外执行补给，避免阻塞其他获取代理的线程。
+        # 必须在判断池为空之前补给：否则冷启动时直接 return None，
+        # 非独占 requests/curl_cffi 路径会永远拿不到代理。
+        if need_replenish:
+            self.check_and_replenish(threshold=200, target_count=1000, source=source)
+
+        with self._lock:
             if not self._working_proxies:
                 return None
-                
+
             if source:
                 domain_proxies = [p for p in self._working_proxies if source in p.get("valid_sources", set())]
             else:
                 domain_proxies = []
-                
+
             if domain_proxies:
                 p = random.choice(domain_proxies)
             else:
                 p = random.choice(self._working_proxies)
-                
+
             proxy_url = f"{p['protocol']}://{p['address']}"
-        
-        # 锁外执行补给，避免阻塞其他获取代理的线程
-        if need_replenish:
-            self.check_and_replenish(threshold=200, target_count=1000, source=source)
-        
         return proxy_url
 
     def get_random_proxy(self, source: Optional[str] = None) -> Optional[str]:

@@ -202,7 +202,7 @@ def _orphan_manage(params: Dict[str, Any]) -> None:
         builtins.input = original_input
 
 
-def _export_links(params: Dict[str, Any]) -> None:
+def _export_links(params: Dict[str, Any]) -> int:
     import os
     import sqlite3
     from datetime import datetime
@@ -215,10 +215,10 @@ def _export_links(params: Dict[str, Any]) -> None:
     )
     if not os.path.isfile(src):
         print(f"[导出] 源数据库不存在或不是文件: {src}")
-        return
+        return 1
     if not dst.lower().endswith(".db"):
         print("[导出] 目标路径必须以 .db 结尾")
-        return
+        return 1
     try:
         same_file = os.path.samefile(src, dst)
     except OSError:
@@ -226,14 +226,14 @@ def _export_links(params: Dict[str, Any]) -> None:
     live_db = os.path.normcase(os.path.realpath(get_db_path()))
     if same_file or os.path.normcase(os.path.realpath(dst)) == live_db:
         print("[导出] 源库与目标库不能是同一文件，已拒绝执行")
-        return
+        return 1
     print(f"[导出] 源库: {src}", flush=True)
     overwrite = bool(params.get("overwrite"))
     if os.path.exists(dst):
         if not overwrite:
             print(f"[导出] 目标文件已存在，为安全起见拒绝覆盖: {dst}")
             print("[导出] 如需重建该轻量库，请勾选「允许覆盖已存在的目标文件」")
-            return
+            return 1
 
     limit = int(params.get("limit", 0))
     os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
@@ -244,7 +244,7 @@ def _export_links(params: Dict[str, Any]) -> None:
             os.remove(tmp_dst)
         except OSError as exc:
             print(f"[导出] 无法清理残留临时文件: {exc}")
-            return
+            return 1
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     src_conn = sqlite3.connect(src)
@@ -311,15 +311,17 @@ def _export_links(params: Dict[str, Any]) -> None:
             os.remove(tmp_dst)
         except OSError:
             pass
-        return
+        return 1
     size_mb = os.path.getsize(dst) / 1024 / 1024
     print(f"[导出] 完成: {dst} ({size_mb:.2f} MB)", flush=True)
+    return 0
 
 
-def _run_cloud_probe(params: Dict[str, Any]) -> None:
+def _run_cloud_probe(params: Dict[str, Any]) -> int:
     from .cloud_probe import run_probes
 
-    run_probes(params)
+    succeeded = run_probes(params)
+    return 0 if succeeded > 0 else 1
 
 
 RUNNERS = {
@@ -373,7 +375,9 @@ def main() -> int:
         if runner is None:
             print(f"[错误] 未实现的 runner: {tool.runner}")
             return 2
-        runner(params)
+        result = runner(params)
+        if isinstance(result, int) and not isinstance(result, bool):
+            return result
     return 0
 
 

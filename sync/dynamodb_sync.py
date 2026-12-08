@@ -47,6 +47,14 @@ from utils.deduplication import DynamoDBDeduplicationService, get_url_dedup_key
 logger = get_logger(__name__)
 
 TABLE_NAME = "fuli_resources"
+# DynamoDB 全局二级索引的分区键最大 1024 字节。resource_link-index 以
+# resource_link 作为索引键，超长磁力链接会让整个 batch_write_item 请求被
+# ValidationException 拒绝，导致同批其它记录一起丢失。
+MAX_INDEX_KEY_BYTES = 1024
+
+
+def _link_fits_index(resource_link: str) -> bool:
+    return bool(resource_link) and len(resource_link.encode("utf-8")) <= MAX_INDEX_KEY_BYTES
 
 
 def get_dynamodb_client():
@@ -181,7 +189,8 @@ def run_upload(args=None):
     for i, key in enumerate(missing_list, 1):
         item = {"url": {"S": key}}
         magnet = local_items.get(key, "")
-        if magnet:
+        # 超长磁力链接不写入 GSI 键，但仍写入 url 主键，避免整批被拒绝。
+        if _link_fits_index(magnet):
             item["resource_link"] = {"S": magnet}
         batch.append({"PutRequest": {"Item": item}})
         batch_keys.append(key)
@@ -294,7 +303,7 @@ def run_sync_keys(args=None):
                         "PutRequest": {
                             "Item": {
                                 "url": {"S": k},
-                                **({"resource_link": {"S": r}} if (r and len(r.encode('utf-8')) <= 2048) else {})
+                                **({"resource_link": {"S": r}} if _link_fits_index(r) else {})
                             }
                         }
                     }
