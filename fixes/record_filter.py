@@ -614,9 +614,9 @@ def run_duplicates_menu(args=None) -> None:
                 print_banner("去重完成汇总")
                 print(f"  删除重复记录数:        {total_del_rec} 条")
                 if only_http:
-                    print(f"  模式说明:              仅删除链接含 HTTP 重复记录 (优质非 HTTP 链接受保护)")
+                    print("  模式说明:              仅删除链接含 HTTP 重复记录 (优质非 HTTP 链接受保护)")
                 elif only_no_pdf:
-                    print(f"  模式说明:              仅删除无 PDF 重复链接 (已有 PDF 记录已受保护)")
+                    print("  模式说明:              仅删除无 PDF 重复链接 (已有 PDF 记录已受保护)")
                 else:
                     print(f"  级联删除 PDF 文件数:   {total_del_pdf} 个 (失败: {total_fail_pdf} 个)")
                     print(f"  释放物理磁盘空间:      {format_size(total_del_bytes)}")
@@ -728,9 +728,9 @@ def run_duplicates_cli(args) -> None:
     print_banner("CLI 去重执行结果")
     print(f"  删除记录总数:          {total_del_rec} 条")
     if only_http:
-        print(f"  模式说明:              仅删除链接含 HTTP 重复记录 (优质非 HTTP 链接受保护)")
+        print("  模式说明:              仅删除链接含 HTTP 重复记录 (优质非 HTTP 链接受保护)")
     elif only_no_pdf:
-        print(f"  模式说明:              仅删除无 PDF 重复链接 (已有 PDF 记录 100% 安全保护)")
+        print("  模式说明:              仅删除无 PDF 重复链接 (已有 PDF 记录 100% 安全保护)")
     else:
         print(f"  级联删除 PDF 文件数:   {total_del_pdf} 个 (失败: {total_fail})")
         print(f"  释放物理磁盘空间:      {format_size(total_bytes)}")

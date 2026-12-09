@@ -65,9 +65,39 @@ def _sanitize_dead_proxies():
             if not live_proxies:
                 os.environ["NO_PROXY"] = "*"
                 os.environ["no_proxy"] = "*"
+            else:
+                # 仍有存活代理时，将失效代理的 host 追加进 NO_PROXY（逗号分隔、去重），
+                # 防止后续库重新读取环境变量时误用已失效的代理地址
+                dead_hosts = []
+                for dead_proto, dead_url in dead_proxies.items():
+                    # 'no' 条目（no_proxy）的值不是代理 URL，其 host 不应进入 NO_PROXY 黑名单
+                    if dead_proto == "no":
+                        continue
+                    try:
+                        parsed_dead = urlparse(
+                            dead_url if "://" in dead_url else f"http://{dead_url}"
+                        )
+                    except Exception:
+                        continue
+                    host = parsed_dead.hostname
+                    if host and host not in dead_hosts:
+                        dead_hosts.append(host)
+                if dead_hosts:
+                    for var in ("no_proxy", "NO_PROXY"):
+                        parts = [p.strip() for p in os.environ.get(var, "").split(",") if p.strip()]
+                        for host in dead_hosts:
+                            if host not in parts:
+                                parts.append(host)
+                        os.environ[var] = ",".join(parts)
 
+            # 删除与失效代理地址完全匹配的环境变量。
+            # 注意 proto 可能为 'no'（即 no_proxy），其值不是代理 URL，值比较天然排除，
+            # 此处仍显式跳过，保证 no_proxy 的现有设置逻辑不被误删。
             for proto, proxy_url in dead_proxies.items():
-                for var in (proto.upper(), proto.lower()):
+                if proto == "no":
+                    continue
+                candidates = (f"{proto}_proxy", f"{proto.upper()}_PROXY", "all_proxy", "ALL_PROXY")
+                for var in candidates:
                     if os.environ.get(var) == proxy_url:
                         os.environ.pop(var, None)
 
@@ -180,8 +210,15 @@ def _get_default_pdf_base_dir():
             return path
     # 默认 fallback 到统一的 PDF 目录，确保目录存在
     default_path = DEFAULT_PDF_BASE_DIR
-    os.makedirs(default_path, exist_ok=True)
-    return default_path
+    try:
+        os.makedirs(default_path, exist_ok=True)
+        return default_path
+    except OSError as e:
+        # 目录不可写/被占用等场景：模块导入期不能直接崩溃，回退到项目内 pdf/
+        logger.warning("默认 PDF 目录 %s 不可用 (%s)，回退到项目内 pdf/", default_path, e)
+        fallback = os.path.join(PROJECT_ROOT, "pdf")
+        os.makedirs(fallback, exist_ok=True)
+        return fallback
 
 PDF_BASE_DIR = _get_default_pdf_base_dir()
 

@@ -249,6 +249,13 @@ class DynamoDBDeduplicationService:
         with self._lock:
             if url in self._cached_urls or (rel_key and rel_key in self._cached_urls):
                 return True
+        # N1 修复：移除基于本地 Bloom 的否定预过滤。
+        # 原因：Bloom Filter 的“无假阴性”以“集合包含全部已写入 DynamoDB 的 key”
+        # 为前提，但本实例的 Bloom 仅来自本地 pkl（.gitignore 排除、CI 不缓存）
+        # 与进程内增量写入，冷启动/跨进程/跨机器场景下必然不完整。若继续用
+        # `url not in bloom` 判定“不存在”，会跳过 DynamoDB 查询，把历史 URL
+        # 误判为新数据 → 重复抓取与重复入库。这里恢复全量 DynamoDB 查询，
+        # 保证去重正确；Bloom 仍保留写入与落盘，作为将来完整重建的基础。
         try:
             # 优先查完整 URL
             response = self.client.get_item(
@@ -298,7 +305,11 @@ class DynamoDBDeduplicationService:
                     existing.add(url)
                     continue
                 
-                # 2. 登记映射关系
+                # N1 修复：移除 Bloom 否定预过滤（本地 pkl 不保证跨进程完整，
+                # 冷启动下会把全部历史 URL 误判为不存在）。恢复全量 DynamoDB
+                # 批量查询，保证跨进程去重正确；Bloom 仅保留写入/落盘备用。
+
+                # 3. 登记映射关系
                 if url not in key_to_original:
                     key_to_original[url] = []
                 key_to_original[url].append(url)

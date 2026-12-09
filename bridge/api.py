@@ -243,7 +243,12 @@ def tools() -> Dict[str, Any]:
 
 
 @app.post("/api/jobs", status_code=201)
-def create_job(request: JobRequest) -> Dict[str, Any]:
+def create_job(request: JobRequest, http_request: Request) -> Dict[str, Any]:
+    # 任务可触发文件写盘/数据库维护，必须只允许本机客户端调用；
+    # 开发期 Vite 代理 / 远端恶意请求一律拒绝，保持简单不引入 token。
+    client_host = (http_request.client.host or "").lower() if http_request.client else ""
+    if client_host not in ("127.0.0.1", "localhost", "::1"):
+        raise HTTPException(status_code=403, detail="任务接口仅允许本机调用")
     try:
         job = jobs.create_job(request.tool_id, request.params)
     except KeyError as exc:

@@ -64,11 +64,26 @@ class GcbtCrawler(PlaywrightBaseCrawler):
     def run(self, is_test=False, start_page=1, end_page=1, max_workers=None, **kwargs):
         """站点级 5xx 故障时优雅跳过，避免误报为爬虫熔断导致 CI 失败。"""
         if not self._site_available():
+            # 与基类 run() 保持一致的状态初始化，确保摘要与日志字段完整可用
+            self.start_time = time.time()
+            self.is_test = is_test
+            self.quiet = kwargs.get('quiet', False)
+            self.resume = kwargs.get('resume', False)
+            self.no_pdf = kwargs.get('no_pdf', False)
+
             self.site_unavailable = True
             msg = (f"[{self.source_name}] 站点 {self.base_url} 当前返回 5xx/不可达，"
                    "跳过本次抓取，待站点恢复后自动继续")
             self.log.warning(msg)
             print(f"::warning title=站点暂不可用 [{self.source_name}]::{msg}", flush=True)
+
+            # 提前 return 也必须走 on_finish()：基类 run() 通过 finally 保证
+            # 摘要生成与 Playwright 资源释放，这里手动补齐等价生命周期，
+            # 避免 summary_gcbt.json 缺失导致汇总 Job 误判。
+            try:
+                self.on_finish()
+            except Exception as e:
+                self.log.warning("站点不可用跳过时释放资源/生成摘要失败: %s", e)
             return
         self.site_unavailable = False
         return super().run(

@@ -33,7 +33,6 @@
 
 import os
 import sys
-import shutil
 import sqlite3
 import time
 import argparse
@@ -121,16 +120,32 @@ def sync_data(db_path: str = None, do_backup: bool = True, delete_cloud: bool = 
     failed_batch_rows = 0
     synced_ids = []
 
+    # S2 修复：失败批次重试状态。写入失败的批次不再被游标越过，而是把
+    # 水位回退到该批起始 id 之前，下一轮重新拉取整批重试（INSERT OR IGNORE
+    # 保证幂等）；同一批次连续失败超过 MAX_BATCH_RETRIES 次则明确报错并
+    # 终止同步，游标保留在失败批之前，下次运行自动重试，防止死循环。
+    MAX_BATCH_RETRIES = 3
+    batch_retry_counts = {}   # 失败批次起始 id -> 连续失败次数（防死循环计数）
+    retrying_min_id = None    # 待重试批次的起始 id（None 表示无待重试批）
+    # 批次处理前的统计快照：重试时恢复快照重新累计，保证最终统计不重复计数。
+    # N5 修复：第 5 项为 synced_ids 的拷贝。失败批次若在 commit 成功后、
+    # 计算 new_ids 时抛异常，synced_ids 可能已被污染；重拉时须一并回滚，
+    # 否则该批云端 ID 会进入清理清单，造成数据丢失。
+    batch_snapshot = (0, 0, 0, 0, [])
+
     initial_local_count = get_row_count(local_conn)
     print(f"[*] 同步前本地数据库资源数: {initial_local_count}")
     print("[*] 开始分页同步云端数据...")
 
     while True:
+        # 存在待重试的失败批次时，把游标回退到该批起始 id 重新拉取（含该批），
+        # 使下一页重新包含失败记录；INSERT OR IGNORE 保证重试写入幂等。
+        fetch_gt_id = last_id if retrying_min_id is None else retrying_min_id - 1
         try:
             resp = (
                 sb_client.table(table_name)
                 .select("*")
-                .gt("id", last_id)
+                .gt("id", fetch_gt_id)
                 .order("id", desc=False)
                 .limit(batch_size)
                 .execute()
@@ -143,6 +158,32 @@ def sync_data(db_path: str = None, do_backup: bool = True, delete_cloud: bool = 
         if not data_list:
             break
 
+        # 本次拉取批次的边界 id（data_list 按 id 升序排列）
+        batch_min_id = data_list[0]['id']
+        batch_max_id = data_list[-1]['id']
+
+        # 重试路径：重拉页面必须仍以待重试批次起始 id 开头（同一 gt 锚点 +
+        # 升序 + limit，正常情况下重拉内容与原失败批完全一致）。若该批记录
+        # 已被外部删除而无法重拉，则放弃重试，本页按普通批次继续处理，
+        # 避免卡死。
+        if retrying_min_id is not None:
+            if batch_min_id != retrying_min_id:
+                print(f"[!] 失败批次起始 id={retrying_min_id} 已无法重新拉取（可能已被删除），放弃重试继续同步")
+                retrying_min_id = None
+            else:
+                # 回退重拉成功：恢复到该批首次处理前的统计快照，重新累计
+                # 本批结果，防止读取统计与失败统计被重复累加。
+                # N5 修复：同步回滚 synced_ids，避免污染云端清理清单。
+                (total_fetched, skipped_no_url, failed_batches,
+                 failed_batch_rows, synced_snapshot) = batch_snapshot
+                synced_ids[:] = synced_snapshot
+
+        # 批次处理前保存统计快照（仅非重试批需要保存；重试批沿用原快照）
+        if retrying_min_id is None:
+            batch_snapshot = (
+                total_fetched, skipped_no_url, failed_batches, failed_batch_rows,
+                list(synced_ids),
+            )
         total_fetched += len(data_list)
         print(f"[*] 已从云端读取到 {len(data_list)} 条记录 (累计: {total_fetched})...")
 
@@ -184,6 +225,7 @@ def sync_data(db_path: str = None, do_backup: bool = True, delete_cloud: bool = 
                 cursor.execute(f"SELECT url FROM resources WHERE url IN ({placeholders})", chunk)
                 existing_local_urls.update(row[0] for row in cursor.fetchall())
 
+        write_failed = False
         if insert_tuples:
             try:
                 cursor = local_conn.cursor()
@@ -207,13 +249,40 @@ def sync_data(db_path: str = None, do_backup: bool = True, delete_cloud: bool = 
                 synced_ids.extend(new_ids)
             except Exception as e:
                 local_conn.rollback()
-                # 单批失败不应终止整个同步流程（已提交的批次是有效的，
-                # 直接 exit 会留下半同步状态且无法继续补齐剩余数据）。
+                # S2 修复：写入失败不再越过该批，而是回退游标整批重试
+                # （INSERT OR IGNORE 保证幂等），超过重试上限才终止同步。
+                write_failed = True
                 failed_batches += 1
                 failed_batch_rows += len(insert_tuples)
-                print(f"[-] 批量写入本地 SQLite 失败（已跳过该批）: {e}")
+                print(f"[-] 批量写入本地 SQLite 失败: {e}")
 
-        last_id = data_list[-1]['id']
+        if write_failed:
+            # 同一批次连续失败计数（以防死循环）；第 1 次失败先安排重试
+            fail_key = batch_min_id
+            batch_retry_counts[fail_key] = batch_retry_counts.get(fail_key, 0) + 1
+            if batch_retry_counts[fail_key] > MAX_BATCH_RETRIES:
+                # 重试上限耗尽：明确报错并终止同步循环。last_id 保持在该批
+                # 之前（回退状态），下次运行自动重新同步该批及之后的数据。
+                print(f"[-] 严重：批次 [起始 id={fail_key}] 连续失败 {batch_retry_counts[fail_key]} 次，"
+                      f"终止同步。游标保留在 id<{fail_key}，下次运行将自动重试该批及后续数据。")
+                break
+            # 游标回退到失败批之前，下一轮整批重拉重试；重试成功后按成功
+            # 路径恢复快照并清除重试状态与计数。
+            retrying_min_id = batch_min_id
+            last_id = batch_min_id - 1
+        else:
+            # S2 修复核心：游标推进绑定到成功路径。仅在本批成功提交（或整批
+            # 无待写记录）后才推进到本批最大 id；失败批走上方回退分支。
+            last_id = batch_max_id
+            if retrying_min_id is not None:
+                # 失败批次重试成功：统计已在重拉时恢复到失败前快照并重新
+                # 累计，此处只需清理重试状态与防死循环计数。
+                retrying_min_id = None
+                batch_retry_counts.pop(batch_min_id, None)
+
+    if failed_batches:
+        print(f"[!] 本次同步结束时有 {failed_batches} 批写入失败，对应云端记录未被越过，"
+              f"下次运行将自动重试（终止重试的批次游标保留在失败批之前）。")
 
     final_local_count = get_row_count(local_conn)
     local_added = final_local_count - initial_local_count

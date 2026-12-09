@@ -32,7 +32,7 @@ import os
 import sys
 import time
 import sqlite3
-from typing import Dict, List, Optional, Set
+from typing import Set
 from concurrent.futures import ThreadPoolExecutor
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -72,9 +72,12 @@ def get_dynamodb_client():
     )
 
 
-def ensure_dynamodb_table(client=None, table_name=TABLE_NAME, key_name="url"):
-    """检查并自动创建 DynamoDB 表（若不存在）"""
-    import boto3
+def ensure_dynamodb_table(client=None, table_name=TABLE_NAME, key_name="url") -> bool:
+    """检查并自动创建 DynamoDB 表（若不存在）。
+
+    返回 True 表示表可用；返回 False 表示检查/创建失败（如权限不足），
+    调用方应终止后续云端写入，不再静默吞掉建表异常。
+    """
     from botocore.exceptions import ClientError
     client = client or get_dynamodb_client()
     try:
@@ -87,7 +90,7 @@ def ensure_dynamodb_table(client=None, table_name=TABLE_NAME, key_name="url"):
             for name in page.get("TableNames", [])
         }
         if table_name in existing_tables:
-            return
+            return True
         print(f"[*] 表 {table_name} 不存在，正在创建 (25 RCU / 25 WCU)...")
         client.create_table(
             TableName=table_name,
@@ -102,8 +105,23 @@ def ensure_dynamodb_table(client=None, table_name=TABLE_NAME, key_name="url"):
         waiter = client.get_waiter("table_exists")
         waiter.wait(TableName=table_name)
         print(f"[+] 表 {table_name} 创建成功！")
+        return True
     except ClientError as e:
+        error_code = e.response.get("Error", {}).get("Code", "")
+        if error_code == "ResourceInUseException":
+            # 并发场景下另一进程正在创建同一张表：视为建表成功，但仍需
+            # describe_table 确认表确实存在且可见，确认失败按建表失败处理。
+            print(f"[*] 表 {table_name} 正在被其它进程创建，正在确认表状态...")
+            try:
+                client.describe_table(TableName=table_name)
+                print(f"[+] 表 {table_name} 已存在（并发创建场景），继续执行。")
+                return True
+            except ClientError as confirm_err:
+                print(f"[-] 并发创建确认失败: {confirm_err}")
+                return False
+        # 其它 ClientError（权限不足、网络配额等）：明确报错并返回失败
         print(f"[-] 检查/创建表失败: {e}")
+        return False
 
 
 # ===================================================================
@@ -150,7 +168,11 @@ def run_upload(args=None):
         return
 
     client = get_dynamodb_client()
-    ensure_dynamodb_table(client, TABLE_NAME, "url")
+    if not ensure_dynamodb_table(client, TABLE_NAME, "url"):
+        # 建表失败（权限不足/网络异常等）：云端表不可用，终止上传流程，
+        # 不再继续 get_cloud_keys / batch_write_item，避免后续调用全部失败。
+        print(f"[-] 错误: DynamoDB 表 {TABLE_NAME} 不可用，终止上传。请检查 AWS 权限与配置后重试。")
+        return
 
     # 读取本地所有记录
     conn = sqlite3.connect(db_path)

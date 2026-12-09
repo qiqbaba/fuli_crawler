@@ -39,11 +39,9 @@ import time
 import argparse
 import threading
 import concurrent.futures
-from pathlib import Path
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import ClientError
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -238,13 +236,28 @@ def _download_one(pdf, output_dir, resume):
     local_dir = os.path.dirname(local_path)
 
     if resume and os.path.exists(local_path):
-        if os.path.getsize(local_path) == pdf["size"]:
+        try:
+            local_size = os.path.getsize(local_path)
+        except OSError:
+            local_size = None
+        # M7 修复：断点续传跳过条件除大小相等外，还必须通过 PDF magic
+        # 头校验（复用 _looks_like_pdf）。大小相等只能排除截断，无法排除
+        # 损坏/非 PDF 的同名文件；校验失败则走正常重新下载覆盖流程。
+        if local_size is not None and local_size == pdf["size"] and _looks_like_pdf(local_path):
             with _counter_lock:
                 _counter["skipped"] += 1
                 _counter["done"] += 1
             return "skipped", relative_path, 0
 
-    os.makedirs(local_dir, exist_ok=True)
+    try:
+        os.makedirs(local_dir, exist_ok=True)
+    except OSError as e:
+        # M7 修复：建目录失败（权限/磁盘异常）不再抛出打断线程池，按
+        # 单文件失败计入统计，与其它失败路径口径一致。
+        with _counter_lock:
+            _counter["failed"] += 1
+            _counter["done"] += 1
+        return "fail", f"{relative_path} (创建目录失败: {e})", 0
     client = _get_thread_client()
     try:
         client.download_file(R2_BUCKET_NAME, key, local_path)
@@ -368,7 +381,7 @@ def download_all_pdfs(output_dir, pdfs, resume=True, workers=30):
 
     elapsed = time.time() - start_time
     print(f"\n{'=' * 50}")
-    print(f"下载完成！")
+    print("下载完成！")
     print(f"  成功: {s}")
     print(f"  跳过: {sk}")
     print(f"  失败: {f}")
@@ -600,7 +613,7 @@ def run_delete_flow(client, output_dir, delete_candidates, del_prefix, args,
         if deleted_fail > 0:
             print(f"  ❌ {deleted_fail} 个文件删除失败")
     else:
-        print(f"\n[*] 未检测到本地已有副本的文件")
+        print("\n[*] 未检测到本地已有副本的文件")
         deleted_ok = 0
         deleted_fail = 0
 
@@ -613,7 +626,7 @@ def run_delete_flow(client, output_dir, delete_candidates, del_prefix, args,
                 local_part = _strip_pdf_prefix(obj["key"])
                 print(f"  📄 {local_part}  ({format_size(obj['size'])})")
         else:
-            print(f"  (文件列表已隐藏)")
+            print("  (文件列表已隐藏)")
         print(f"{'=' * 50}")
 
         should_delete_missing = False
@@ -640,11 +653,11 @@ def run_delete_flow(client, output_dir, delete_candidates, del_prefix, args,
         else:
             print(f"[*] 已跳过 {len(local_missing)} 个本地无副本的文件")
     else:
-        print(f"[*] 所有文件在本地均有副本，无需额外确认")
+        print("[*] 所有文件在本地均有副本，无需额外确认")
 
     flow_elapsed = time.time() - flow_start_time
     print(f"\n{'=' * 50}")
-    print(f"删除操作完成！")
+    print("删除操作完成！")
     print(f"  成功: {deleted_ok}")
     print(f"  失败: {deleted_fail}")
     if deleted_fail > 0:
@@ -709,7 +722,7 @@ def main():
             print("\n[*] 已取消")
             return
 
-    print(f"[*] 初始化 R2 客户端...")
+    print("[*] 初始化 R2 客户端...")
     client = get_r2_client()
 
     prefix = "pdf/"
@@ -721,7 +734,7 @@ def main():
         del_prefix = args.delete_prefix if args.delete_prefix else prefix
         print(f"[*] 仅删除模式，前缀: {del_prefix}")
         show_details = _confirm_listing(del_prefix, args)
-        print(f"[*] 正在列出 R2 中的文件...")
+        print("[*] 正在列出 R2 中的文件...")
         delete_candidates = list_all_objects(client, prefix=del_prefix)
         print(f"[*] 找到 {len(delete_candidates)} 个文件")
         run_delete_flow(client, output_dir, delete_candidates, del_prefix, args,

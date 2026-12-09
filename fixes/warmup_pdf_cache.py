@@ -107,7 +107,7 @@ def warmup_all_pdf_cache(max_workers: int = None, dpi: int = 105, quality: int =
         print(f"❌ 找不到数据库文件: {db_path}")
         return
 
-    print(f"📊 正在从数据库读取 PDF 记录...")
+    print("📊 正在从数据库读取 PDF 记录...")
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
     cursor.execute("SELECT id, title, pdf_path FROM resources WHERE pdf_path IS NOT NULL AND pdf_path != ''")

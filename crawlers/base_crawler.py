@@ -26,9 +26,10 @@ def record_resource_retry(source_name: str, title: str, url: str, attempts: int,
     """单独记录每条资源抓取/PDF生成的重试统计数据到 CSV 文件"""
     try:
         os.makedirs("logs", exist_ok=True)
-        file_exists = os.path.isfile(_RETRY_CSV_PATH)
-        
+
         with _RETRY_CSV_LOCK:
+            # 存在性判断必须放在锁内：放锁外时多线程可同时判 False 并各写一行表头
+            file_exists = os.path.isfile(_RETRY_CSV_PATH)
             with open(_RETRY_CSV_PATH, mode="a", encoding="utf-8-sig", newline="") as f:
                 writer = csv.writer(f)
                 if not file_exists:
@@ -531,10 +532,25 @@ class BaseCrawler:
         # 结果收集与返回仍会引用该变量，否则抛 UnboundLocalError 掩盖原始异常。
         failed_items = []
 
+        def _run_with_cleanup(raw_item, idx):
+            """在工作线程自身内执行并处理资源，确保资源在其创建线程内释放。"""
+            try:
+                return self.process_sub_page_if_needed(raw_item, idx)
+            finally:
+                # N2 修复：原实现在线程池 finally 中提交 max_workers*2 个
+                # destroy_thread_resources 任务，由哪个 worker 领取不确定，
+                # 部分线程资源残留；且每次调用都会新建 ThreadPoolExecutor，
+                # worker 线程不跨页复用，保留 browser 无实际收益。改为由工作
+                # 线程在自身 finally 中清理，彻底消除残留。
+                try:
+                    browser_factory.destroy_thread_resources()
+                except Exception as e:
+                    self.log.warning("工作单元清理浏览器资源失败: %s", e)
+
         try:
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 future_to_idx = {
-                    executor.submit(self.process_sub_page_if_needed, raw_item, idx): idx
+                    executor.submit(_run_with_cleanup, raw_item, idx): idx
                     for idx, raw_item in items_to_process
                 }
 
@@ -550,21 +566,10 @@ class BaseCrawler:
                         except Exception as e:
                             self.log.error("线程处理索引为 [%s] 的项目时发生异常: %s", idx, e)
                 finally:
-                    # 无论成功或异常，都在线程池关闭前提交清理任务给工作线程，在线程自身内释放 Playwright 资源
-                    self.log.info("正在清理工作线程的浏览器资源...")
-                    clean_futures = []
-                    # 提交两倍于线程数的清理任务，确保每个 worker 线程至少执行一次，
-                    # 避免清理任务分配不均导致部分线程的 Playwright 资源未释放。
-                    for _ in range(max_workers * 2):
-                        try:
-                            clean_futures.append(executor.submit(browser_factory.destroy_thread_resources))
-                        except Exception:
-                            pass
-                    for fut in clean_futures:
-                        try:
-                            fut.result()
-                        except Exception as e:
-                            self.log.warning("工作线程自助清理资源失败: %s", e)
+                    # N2 修复：清理已前移到 _run_with_cleanup 的工作单元 finally，
+                    # 不再向线程池批量提交 destroy_thread_resources（分配不确定、
+                    # 部分 worker 资源残留）。此处仅保留结构兼容。
+                    pass
 
                 # 按预分配顺序遍历（Python 3.7+ 保持插入顺序），无需排序
                 for idx, raw_item in items_to_process:
@@ -616,7 +621,7 @@ class BaseCrawler:
             is_jp_results = batch_is_japanese(titles)
             filtered_jp = []
             jp_skipped = 0
-            for d, is_jp in zip(results, is_jp_results):
+            for d, is_jp in zip(results, is_jp_results, strict=True):
                 if is_jp:
                     jp_skipped += 1
                     if d.get('url'):
@@ -635,7 +640,7 @@ class BaseCrawler:
             is_fh_results = batch_has_fanhao(titles)
             filtered_fh = []
             fh_skipped = 0
-            for d, is_fh in zip(results, is_fh_results):
+            for d, is_fh in zip(results, is_fh_results, strict=True):
                 if is_fh:
                     fh_skipped += 1
                     if d.get('url'):
@@ -855,7 +860,7 @@ class BaseCrawler:
         inserted_before = self.total_inserted_count
         from config import is_local_mode
         is_gha = not is_local_mode()
-        early_break = False
+        # N6：early_break 变量在 M2 修复后已无读取者，初始化与全部赋值一并移除
         is_multi_category = bool(class_name and hasattr(self, 'get_categories') and len(self.get_categories()) > 1)
 
         if not hasattr(self, 'start_time') or self.start_time is None:
@@ -878,7 +883,6 @@ class BaseCrawler:
                         failed_list_pages.append(page_num)
                     self.log.error("❌ 页面 %s 抓取失败或无内容 [网络/请求失败] (连续失败 %s/%s)。", page_num, consecutive_failed_pages, self.max_consecutive_failed_pages)
                     if self._check_circuit_breaker(consecutive_failed_pages, page_num, class_name, is_multi_category=is_multi_category, fail_type="network"):
-                        early_break = True
                         break
                     continue
 
@@ -891,7 +895,6 @@ class BaseCrawler:
                         failed_list_pages.append(page_num)
                     self.log.error("❌ 页面 %s 未提取到有效项 [解析为空] (连续失败 %s/%s)。", page_num, consecutive_failed_pages, self.max_consecutive_failed_pages)
                     if self._check_circuit_breaker(consecutive_failed_pages, page_num, class_name, is_multi_category=is_multi_category, fail_type="empty_parse"):
-                        early_break = True
                         break
                     time.sleep(random.uniform(1.0, 2.0))
                     continue
@@ -928,10 +931,16 @@ class BaseCrawler:
                     self.log.info("页面 %s 所有项均已被跳过。", page_num)
                     self.total_skipped_count += skipped_count
                     if class_name is not None:
-                        self._save_page_state(class_name, page_num + 1)
+                        # 与正常处理路径保持一致的保护逻辑：
+                        # 断点不得越过本板块已记录的失败列表页或最早失败详情页，否则 --resume 会永久漏抓。
+                        safe_next = page_num + 1
+                        if failed_list_pages:
+                            safe_next = min(safe_next, min(failed_list_pages))
+                        if first_failed_page is not None:
+                            safe_next = min(safe_next, first_failed_page)
+                        self._save_page_state(class_name, safe_next)
                     if early_stop_triggered or self._check_early_stop_condition(consecutive_count, consecutive_subpage_count):
                         self.log.info("\n[任务结束] 爬虫已追溯到历史抓取位置，安全退出翻页循环。")
-                        early_break = True
                         break
                     self._sleep_between_pages(self.no_pdf)
                     continue
@@ -975,7 +984,6 @@ class BaseCrawler:
 
                 if early_stop_triggered or self._check_early_stop_condition(consecutive_count, consecutive_subpage_count):
                     self.log.info("\n[任务结束] 爬虫已追溯到历史抓取位置，安全退出翻页循环。")
-                    early_break = True
                     break
 
                 self._sleep_between_pages(self.no_pdf)
@@ -993,7 +1001,6 @@ class BaseCrawler:
                     consecutive_failed_pages, page_num, class_name,
                     is_multi_category=is_multi_category, fail_type="exception"
                 ):
-                    early_break = True
                     break
             finally:
                 if is_gha:
@@ -1025,7 +1032,10 @@ class BaseCrawler:
                 reason_type = "unknown"
             self.failed_category_reasons[class_name] = reason_type
 
-        if class_name is not None and not early_break:
+        # 早停/熔断时也必须执行最终校正：
+        # 熔断 break 发生在页面级 _save_page_state 之前，若跳过校正，
+        # 残留的旧断点可能越过失败页/失败详情，导致 --resume 永久漏抓。
+        if class_name is not None:
             # 断点不得越过最早未恢复的失败页/失败详情，否则 --resume 会永久漏抓。
             if remaining_list_pages:
                 safe_next = min(remaining_list_pages)

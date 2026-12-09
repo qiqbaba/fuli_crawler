@@ -21,7 +21,7 @@ import csv
 import json
 import argparse
 from collections import defaultdict
-from datetime import datetime, timezone, timedelta
+from datetime import timezone, timedelta
 
 # 确保能加载项目根目录模块
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -219,7 +219,7 @@ def export_to_csv(results, output_dir):
             avg_d = fmt_size(s["size"] / s["count"]) if s["count"] else "0 B"
             writer.writerow([d, s["count"], cnt_pct, s["size"], fmt_size(s["size"]), sz_pct, avg_d])
 
-    print(f"\n[+] CSV 报表已成功导出至:")
+    print("\n[+] CSV 报表已成功导出至:")
     print(f"    - {upload_csv}")
     print(f"    - {publish_csv}")
 

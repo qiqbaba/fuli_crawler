@@ -656,8 +656,10 @@ class ProxyPool:
                 self.verify_proxies(force=True, target_count=target_count, test_url=test_url, source=source)
 
             # 如果复用已有代理池验证后，可用代理依然低于阈值，则重新抓取网络代理源
+            # ignore_flags=True：本方法内部已持有补给权（_is_replenishing=True），
+            # 二次判断不能被自身持有的标志位短路，否则 still_need 恒为 False
             with self._lock:
-                still_need = self._should_replenish(source, threshold)
+                still_need = self._should_replenish(source, threshold, ignore_flags=True)
 
             if still_need or not has_enough_candidates:
                 logger.info("针对爬虫源 %s 的可用代理依然不足，正在重新同步抓取代理源...", source or "global")
@@ -671,9 +673,16 @@ class ProxyPool:
             with self._lock:
                 self._is_replenishing = False
 
-    def _should_replenish(self, source: Optional[str] = None, threshold: int = 100) -> bool:
-        """在锁内快速判断是否需要触发补给（不执行实际补给）"""
-        if self._is_replenishing or self._is_verifying:
+    def _should_replenish(self, source: Optional[str] = None, threshold: int = 100,
+                          ignore_flags: bool = False) -> bool:
+        """在锁内快速判断是否需要触发补给（不执行实际补给）
+
+        Args:
+            ignore_flags: 为 True 时跳过 _is_replenishing/_is_verifying 标志短路。
+                仅供 check_and_replenish 内部二次判断使用——彼时本线程已持有
+                补给权，标志位恒为 True，若参与短路会使二次判断永远返回 False。
+        """
+        if not ignore_flags and (self._is_replenishing or self._is_verifying):
             return False
             
         # 1. 如果总的可用代理少于调用方要求的阈值，需要补给

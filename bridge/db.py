@@ -84,9 +84,18 @@ _ORPHAN_COUNT_LOCK = threading.Lock()
 _ORPHAN_COUNT_STATE: Dict[str, Any] = {"value": 0, "ts": 0.0, "running": False}
 
 
-def _set_orphan_count(value: int) -> None:
-    """记录最近一次孤儿扫描结果，供顶栏统计直接复用。"""
+def _set_orphan_count(value: int, generation: Optional[int] = None) -> None:
+    """记录最近一次孤儿扫描结果，供顶栏统计直接复用。
+
+    generation 非空时在锁内与当前 _SCAN_GENERATION 比较，仅一致才写入：
+    扫描期间若发生 invalidate_scans()（代次自增），旧扫描结果已过期，
+    不得覆盖新状态并为缓存续命。
+    """
     with _ORPHAN_COUNT_LOCK:
+        if generation is not None:
+            with _SCAN_GEN_LOCK:
+                if generation != _SCAN_GENERATION:
+                    return
         _ORPHAN_COUNT_STATE["value"] = int(value)
         _ORPHAN_COUNT_STATE["ts"] = time.monotonic()
 
@@ -347,6 +356,10 @@ def _orphan_records() -> List[Dict[str, Any]]:
     """扫描磁盘上存在但数据库未登记的孤儿 PDF，生成 ORPHAN-n 虚拟记录。"""
 
     def produce() -> List[Dict[str, Any]]:
+        # 记录扫描开始时的缓存代次：扫描期间 invalidate_scans() 自增代次后，
+        # 本次结果已过期，结束时不得写回计数缓存（避免为过期值续命）。
+        with _SCAN_GEN_LOCK:
+            generation = _SCAN_GENERATION
         # PDF 可能位于 config.PDF_BASE_DIR（外置盘）或项目内 pdf/ 历史目录，
         # 与 _disk_pdf_sizes/resolve_pdf_path 的候选范围保持一致。
         scan_roots: List[str] = []
@@ -364,7 +377,7 @@ def _orphan_records() -> List[Dict[str, Any]]:
             seen_roots.add(root_key)
             scan_roots.append(abs_root)
         if not scan_roots:
-            _set_orphan_count(0)
+            _set_orphan_count(0, generation)
             return []
         from utils.pdf_utils import parse_filename
 
@@ -383,8 +396,10 @@ def _orphan_records() -> List[Dict[str, Any]]:
                     clean = str(row["pdf_path"]).replace("\\", "/").lstrip("/")
                     if clean.startswith("pdf/"):
                         clean = clean[4:]
+                    # N4 修复：只用带目录的相对路径做匹配。原实现还加入纯文件名
+                    # （os.path.basename），导致磁盘上任意目录的同名 PDF 都被误判
+                    # 为已入库，跨扫描根的同名孤儿被漏报。
                     db_paths.add(clean.lower())
-                    db_paths.add(os.path.basename(clean).lower())
 
         records: List[Dict[str, Any]] = []
         index = 1
@@ -395,7 +410,8 @@ def _orphan_records() -> List[Dict[str, Any]]:
                         continue
                     full_path = os.path.join(root, name)
                     rel = os.path.relpath(full_path, scan_root).replace("\\", "/").lower()
-                    if rel in db_paths or name.lower() in db_paths:
+                    # N4 修复：仅按相对路径精确匹配，不再用纯文件名兜底匹配
+                    if rel in db_paths:
                         continue
                     try:
                         size = os.path.getsize(full_path)
@@ -436,7 +452,7 @@ def _orphan_records() -> List[Dict[str, Any]]:
                 })
                 index += 1
         # 扫描完成后同步顶栏统计，避免用户已经在孤儿视图看到结果而顶栏仍为 0
-        _set_orphan_count(len(records))
+        _set_orphan_count(len(records), generation)
         return records
 
     return _cached_scan("orphans", produce)
@@ -577,8 +593,12 @@ def _order_clause(sort_by: str, dup_field: str) -> str:
 
 def _refresh_orphan_count() -> None:
     """后台线程：重新扫描磁盘孤儿并更新缓存。"""
+    # 扫描前记录代次：若扫描期间发生 invalidate_scans()，本次结果过期，
+    # 由 _set_orphan_count 的代次比较拦截写入。
+    with _SCAN_GEN_LOCK:
+        generation = _SCAN_GENERATION
     try:
-        _set_orphan_count(len(_orphan_records()))
+        _set_orphan_count(len(_orphan_records()), generation)
     except Exception:
         pass
     finally:
@@ -978,32 +998,38 @@ def delete_record(record_id: Any, pdf_path: str = "") -> Dict[str, Any]:
     target_pdf = ""
     if is_orphan:
         # 孤儿 ID 是扫描序号，目录内文件增删后同一个 ORPHAN-n 可能指向别的
-        # 文件。客户端传入的 pdf_path 必须仍属于当前扫描出的孤儿集合，
-        # 否则可能借过期 ID 删除仍被数据库引用的 PDF。
+        # 文件。删除时只允许命中该 ID 自己在扫描结果中的精确绝对路径
+        # （resolved_path），不做"属于任一孤儿集合"的宽松校验，避免借
+        # 过期/移花接木的 ID 删除仍被数据库引用的其它 PDF。
         provided = str(pdf_path or "").strip()
+        orphan_map: Dict[str, str] = {}
+        for record in _orphan_records():
+            abs_path = record.get("resolved_path") or record.get("_abs_path") or (
+                resolve_pdf_path(record["pdf_path"]) if record.get("pdf_path") else ""
+            )
+            if abs_path:
+                orphan_map[str(record["id"])] = os.path.normcase(os.path.realpath(abs_path))
+        expected = orphan_map.get(str(record_id))
+        if not expected:
+            return {
+                "ok": False, "record_id": str(record_id), "db_deleted": False,
+                "pdf_deleted": False, "other_refs": 0,
+                "message": "该孤儿 ID 已失效（扫描结果已刷新），请刷新列表后重试",
+            }
         if provided:
             target_pdf = resolve_pdf_path(provided)
-            if not target_pdf:
+            if not target_pdf or os.path.normcase(os.path.realpath(target_pdf)) != expected:
                 return {
                     "ok": False, "record_id": str(record_id), "db_deleted": False,
                     "pdf_deleted": False, "other_refs": 0,
-                    "message": "PDF 路径无效或不在允许的目录内",
+                    "message": "PDF 路径与该孤儿记录不匹配或不在允许的目录内",
                 }
-            orphan_paths = set()
-            for record in _orphan_records():
-                abs_path = record.get("_abs_path") or resolve_pdf_path(record["pdf_path"])
-                if abs_path:
-                    orphan_paths.add(os.path.normcase(os.path.realpath(abs_path)))
-            if os.path.normcase(os.path.realpath(target_pdf)) not in orphan_paths:
-                return {
-                    "ok": False, "record_id": str(record_id), "db_deleted": False,
-                    "pdf_deleted": False, "other_refs": 0,
-                    "message": "该 PDF 已不再是孤儿文件（可能已被其他记录引用），已拒绝删除",
-                }
+            # 保持原有逻辑：记录按传入路径展示的 pdf_path
+            pdf_path = provided
         else:
             for record in _orphan_records():
                 if record["id"] == str(record_id):
-                    target_pdf = record.get("_abs_path") or resolve_pdf_path(record["pdf_path"])
+                    target_pdf = record.get("resolved_path") or record.get("_abs_path") or resolve_pdf_path(record["pdf_path"])
                     pdf_path = record["pdf_path"]
                     break
             if not target_pdf:
@@ -1094,10 +1120,6 @@ def list_backups() -> List[Dict[str, Any]]:
             continue
         name = os.path.basename(path).lower()
         if ".db.bak" not in name and ".sqlite.bak" not in name:
-            continue
-        try:
-            stat = os.stat(path)
-        except OSError:
             continue
         try:
             stat = os.stat(path)

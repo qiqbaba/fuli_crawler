@@ -10,10 +10,11 @@
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Tuple
 
-from config import get_db_path
+from config import PROJECT_ROOT, PDF_BASE_DIR, get_db_path
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,64 @@ class Tool:
 
 def _db(p: Dict[str, Any]) -> str:
     return str(p.get("db") or get_db_path())
+
+
+def _allowed_path_roots() -> List[str]:
+    """路径类参数允许落点：项目根、PDF 根、导出目录与 cache 目录（惰性解析）。
+
+    导出目录依赖 fixes.db_utils 的惰性导入（避免导入期副作用），因此每次
+    校验时重新解析而非模块级常量。
+    """
+    roots = [PROJECT_ROOT, PDF_BASE_DIR, os.path.join(PROJECT_ROOT, "cache")]
+    try:
+        from fixes.db_utils import get_export_dir
+
+        roots.append(get_export_dir())
+    except Exception:
+        roots.append(os.path.join(PROJECT_ROOT, "temp_profiles", "fuli_export"))
+    unique: List[str] = []
+    seen = set()
+    for root in roots:
+        real = os.path.normcase(os.path.realpath(root))
+        if real not in seen:
+            seen.add(real)
+            unique.append(real)
+    return unique
+
+
+def _is_allowed_path(raw: str) -> bool:
+    """relpath 越界（不同盘符）时抛 ValueError，统一按违规处理。"""
+    real = os.path.normcase(os.path.realpath(raw))
+    for root in _allowed_path_roots():
+        try:
+            if os.path.commonpath([real, root]) == root:
+                return True
+        except (ValueError, OSError):
+            continue
+    return False
+
+
+# 允许出现白名单校验的路径参数名：数据库 / 源库 / 目标库 / 输出 / 本地目录
+_PATH_PARAM_NAMES = ("dst_path", "db", "src_path", "output", "local_dir")
+
+
+def _validate_path_params(p: Dict[str, Any]) -> None:
+    """路径类参数统一 realpath 后做白名单校验，越界即抛 ValueError。
+
+    在任务创建阶段（normalize_params）拦截，恶意或误填的路径在返回 400
+    时就被拒绝，不会进入子进程执行阶段。
+    """
+    for name in _PATH_PARAM_NAMES:
+        value = p.get(name)
+        if value is None:
+            continue
+        text = str(value).strip()
+        if not text:
+            continue
+        if not _is_allowed_path(text):
+            raise ValueError(
+                f"参数 {name} 的路径不在允许的目录内（项目根 / PDF 目录 / 导出目录 / cache 目录）: {text}"
+            )
 
 
 def _run_flags(p: Dict[str, Any]) -> List[str]:
@@ -162,7 +221,9 @@ def _fetch_sizes_argv(p: Dict[str, Any]) -> List[str]:
     ]
     if p.get("retry"):
         argv.append("--retry")
-    if p.get("apply"):
+    # 写参数 --apply 必须在 run=True 时才允许：否则勾选 apply 即可绕过
+    # Dry Run 直接写库，违背注册表「默认一律预览」的约定。
+    if p.get("run") and p.get("apply"):
         argv.append("--apply")
     if p.get("run"):
         argv += ["--run", "--yes"]
@@ -710,4 +771,7 @@ def normalize_params(tool: Tool, raw: Dict[str, Any]) -> Dict[str, Any]:
             # 文本参数包含数据库/输出路径，200 字符会在长路径下被截断
             value = str(value).strip()[:2000]
         result[spec.name] = value
+    # 路径类参数（dst_path/db/src_path/output/local_dir）必须落在白名单
+    # 目录内：任务创建阶段即失败，由 API 层转成 400 返回给前端。
+    _validate_path_params(result)
     return result

@@ -154,7 +154,6 @@ def query_supabase():
         return None
 
     try:
-        import requests
 
         # 方式 A: 尝试通过 RPC 函数获取表大小
         # 这是 Supabase 推荐的方式（/rest/v1/sql 端点在新项目中已被移除）
@@ -227,7 +226,6 @@ def query_r2(year=None):
 
     import boto3
     from botocore.config import Config
-    from botocore.exceptions import ClientError
 
     client = boto3.client(
         "s3",

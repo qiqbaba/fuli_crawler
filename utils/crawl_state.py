@@ -81,51 +81,72 @@ class SupabaseCrawlStateService:
         self.supabase_url = supabase_url.strip()
         self.supabase_key = supabase_key
 
+    # 建表 SQL：Supabase 已下线 /rest/v1/sql 端点，DDL 只能由用户在
+    # Supabase Dashboard -> SQL Editor 中手动执行。字段与 save_crawl_state
+    # 的 upsert 记录（source/class_name/page_num/completed/updated_at，
+    # on_conflict="source,class_name"）完全一致。
+    CREATE_CRAWL_STATE_SQL = """
+    CREATE TABLE IF NOT EXISTS crawl_state (
+        source TEXT NOT NULL,
+        class_name TEXT NOT NULL,
+        page_num INTEGER,
+        completed BOOLEAN,
+        updated_at TIMESTAMPTZ DEFAULT NOW(),
+        PRIMARY KEY (source, class_name)
+    );
+    """
+
     def _ensure_crawl_state_table(self):
-        """通过 Supabase REST API 的 /sql 端点执行建表语句"""
-        create_sql = """
-        CREATE TABLE IF NOT EXISTS crawl_state (
-            source TEXT NOT NULL,
-            class_name TEXT NOT NULL,
-            page_num INTEGER,
-            completed BOOLEAN,
-            updated_at TIMESTAMPTZ DEFAULT NOW(),
-            PRIMARY KEY (source, class_name)
-        );
+        """探测 Supabase 中 crawl_state 表是否存在。
+
+        Supabase 的 /rest/v1/sql 端点已失效（返回 404），无法通过 REST API
+        执行 DDL，故此方法只做轻量探测：GET /rest/v1/crawl_state?select=id&limit=1，
+        表不存在时 PostgREST 返回 404 与 PGRST205 错误码。
+
+        Returns:
+            True  — 表存在（或本次探测后可用）；
+            False — 表不存在或探测失败，需要用户手动建表。
         """
         try:
-            # 使用 Supabase 的 /rest/v1/sql 端点执行原始 SQL
-            resp = requests.post(
-                f"{self.supabase_url}/rest/v1/sql",
+            resp = requests.get(
+                f"{self.supabase_url}/rest/v1/crawl_state",
+                params={"select": "id", "limit": "1"},
                 headers={
                     "apikey": self.supabase_key,
-                    "Authorization": f"Bearer {self.supabase_key}",
-                    "Content-Type": "application/json"
+                    "Authorization": f"Bearer {self.supabase_key}"
                 },
-                json={"query": create_sql},
                 timeout=10
             )
             if resp.status_code == 200:
-                # 刷新 PostgREST 架构缓存以使新表立即可见
-                requests.post(
-                    f"{self.supabase_url}/rest/v1/rpc/pgrst_reload_schema",
-                    headers={
-                        "apikey": self.supabase_key,
-                        "Authorization": f"Bearer {self.supabase_key}"
-                    },
-                    timeout=5
-                )
-                logger.info("自动创建 crawl_state 表及重新加载架构成功")
                 return True
+            # 表不存在：PostgREST 返回 404，错误码 PGRST205
+            if resp.status_code == 404:
+                body_code = ""
+                try:
+                    body_code = (resp.json() or {}).get("code", "")
+                except Exception:
+                    pass
+                if body_code == "PGRST205" or "crawl_state" in resp.text:
+                    logger.warning("=" * 60)
+                    logger.warning("Supabase 中 crawl_state 表不存在，无法自动建表！")
+                    logger.warning("请先在 Supabase Dashboard -> SQL Editor 中执行以下建表 SQL：")
+                    logger.warning(self.CREATE_CRAWL_STATE_SQL)
+                    logger.warning("=" * 60)
+                    return False
+            # 其它状态码：记录后按探测失败处理
+            logger.warning("探测 Supabase crawl_state 表失败: HTTP %s %s", resp.status_code, resp.text[:200])
+            return False
         except Exception as e:
-            logger.error("尝试自动创建 Supabase crawl_state 表失败: %s", e)
-        
-        logger.warning("无法自动创建 crawl_state 表，请在 Supabase Dashboard -> SQL Editor 中执行：")
-        logger.warning(create_sql)
-        return False
+            logger.error("探测 Supabase crawl_state 表异常: %s", e)
+            return False
 
     def save_crawl_state(self, source, class_name, page_num, completed=False):
-        """保存爬虫断点状态到 Supabase（upsert），按 source + class_name 分别记录"""
+        """保存爬虫断点状态到 Supabase（upsert），按 source + class_name 分别记录
+
+        Returns:
+            True  — 保存成功；False — 保存失败（含表不存在且重试仍失败）。
+            返回 False 时不抛异常，不中断爬虫主流程。
+        """
         record = {
             "source": source,
             "class_name": class_name,
@@ -135,22 +156,35 @@ class SupabaseCrawlStateService:
         }
         try:
             self.client.table("crawl_state").upsert(record, on_conflict="source,class_name").execute()
+            return True
         except Exception as e:
-            # 可能是表不存在，尝试自动创建。PostgREST 的真实报错通常带 public. 前缀
+            # 可能是表不存在，尝试探测确认。PostgREST 的真实报错通常带 public. 前缀
             # （relation "public.crawl_state" does not exist），不能只用固定字符串匹配。
             error_text = str(e)
             if "crawl_state" in error_text and "does not exist" in error_text:
-                logger.info("crawl_state 表不存在，正在尝试自动创建...")
-                self._ensure_crawl_state_table()
-                # 重试一次
+                logger.info("crawl_state 表不存在，正在探测确认...")
+                table_ready = self._ensure_crawl_state_table()
+                if not table_ready:
+                    # 探测已打印建表 SQL 警告；这里明确报错并返回 False，
+                    # 不抛异常中断爬虫主流程
+                    logger.error(
+                        "Supabase save_crawl_state 失败：crawl_state 表不存在且无法自动创建，"
+                        "本次断点状态未保存（source=%s, class_name=%s, page_num=%s）。"
+                        "请按上方警告在 SQL Editor 中建表后重试。",
+                        source, class_name, page_num
+                    )
+                    return False
+                # 表可用，重试一次
                 try:
                     self.client.table("crawl_state").upsert(record, on_conflict="source,class_name").execute()
-                    logger.info("自动创建 crawl_state 表成功，状态已保存")
-                    return
+                    logger.info("crawl_state 表确认可用，状态已保存")
+                    return True
                 except Exception as e2:
                     logger.error("Supabase save_crawl_state 重试仍失败: %s", e2)
+                    return False
             else:
                 logger.error("Supabase save_crawl_state 失败: %s", e)
+                return False
 
     def load_crawl_state(self, source):
         """

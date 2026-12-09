@@ -163,6 +163,7 @@ def _terminate_process_tree(proc: subprocess.Popen) -> None:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=10,
+                check=False,  # N8：taskkill 失败由下方 except 兜底，显式声明
             )
             return
         except Exception:

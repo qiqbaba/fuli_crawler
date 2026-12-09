@@ -125,14 +125,16 @@ function PdfPreview({ path }: { path: string }) {
   }
 
   const handleImageError = (index: number) => {
-    if (index === 0) {
-      setPageCount(0)
-      return
-    }
     const attempt = retries[index] ?? 0
-    // 先对偶发的渲染/网络错误重试一次，避免一次抖动把预览永久截断
+    // 首页与后续页保持一致：先对偶发的渲染/网络错误重试一次，
+    // 避免一次抖动把首页永久判死而降级 iframe。
     if (attempt < 1) {
       setRetries((current) => ({ ...current, [index]: attempt + 1 }))
+      return
+    }
+    if (index === 0) {
+      // 首页重试后仍失败：光栅化不可用，回退到浏览器内置 PDF 查看器
+      setPageCount(0)
       return
     }
     // 只有新追加的末页 404（或重试仍失败）才视为文档结束
@@ -226,7 +228,12 @@ function Card({
       </div>
 
       {item.has_pdf ? (
-        <PdfPreview key={item.pdf_path} path={item.pdf_path} />
+        <PdfPreview
+          key={item.resolved_path || item.pdf_path}
+          // 孤儿预览传 resolved_path：与删除保持一致，避免同相对路径在
+          // 两个扫描根下歧义解析到错误的物理文件
+          path={isOrphan ? (item.resolved_path || item.pdf_path) : item.pdf_path}
+        />
       ) : (
         <div className="card-preview">
           <div className="preview-empty">
@@ -534,7 +541,12 @@ export default function Gallery() {
   }
 
   const deleteMutation = useMutation({
-    mutationFn: (item: RecordItem) => api.deleteRecord(item.id, item.pdf_path),
+    // 孤儿记录必须传 resolved_path（精确绝对路径）：两个扫描根下相对路径
+    // 可能相同，pdf_path 会解析到错误根；后端按 record_id→精确路径映射校验。
+    mutationFn: (item: RecordItem) =>
+      api.deleteRecord(item.id, String(item.id).startsWith('ORPHAN-')
+        ? (item.resolved_path || item.pdf_path)
+        : item.pdf_path),
     onSuccess: (result) => {
       // 只关闭本次删除对应的确认框；并发/延迟返回时不能误关用户
       // 正在查看的另一条记录的确认框。

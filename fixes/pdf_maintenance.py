@@ -1346,6 +1346,14 @@ class MissingPDFDownloader:
                 self.processed += 1
                 self.failed += 1
             item_status = f"[-] 异常 ID={r_id} 来源={source} | 错误: {e}"
+        finally:
+            # Playwright 资源只能在创建它的线程内销毁：无论成功、失败还是异常，
+            # 都由创建资源的 worker 线程在本次调用结束时彻底清理线程本地浏览器，
+            # 避免驱动进程残留（create_browser_context 若未成功创建则此调用为安全空操作）。
+            try:
+                browser_factory.destroy_thread_resources()
+            except Exception as clean_err:
+                print(f"[-] 工作线程清理浏览器资源异常: {clean_err}", flush=True)
 
         elapsed_item = time.time() - t0
         
@@ -1381,19 +1389,9 @@ class MissingPDFDownloader:
                 futures = [executor.submit(self.process_single_record, rec) for rec in missing_records]
                 for _ in as_completed(futures):
                     pass
-                # Playwright 对象只能在创建它的线程内清理。主线程直接调用
-                # destroy_all_resources 会被 "cannot switch to a different
-                # thread" 拒绝，工作线程的驱动进程仍然残留。这里把清理任务
-                # 提交回线程池，确保每个 worker 线程自行释放资源。
-                clean_futures = [
-                    executor.submit(browser_factory.destroy_thread_resources)
-                    for _ in range(self.max_workers * 2)
-                ]
-                for fut in clean_futures:
-                    try:
-                        fut.result()
-                    except Exception:
-                        pass
+                # 各 worker 已在 process_single_record 的 finally 中自行清理线程本地
+                # 浏览器资源（资源只能在其创建线程内销毁），此处无需再向线程池
+                # 提交清理任务，否则哪个 worker 领到任务不确定、清理不彻底。
         finally:
             # 兜底清理主线程/未及清理的记录（跨线程部分会安全失败）。
             try:

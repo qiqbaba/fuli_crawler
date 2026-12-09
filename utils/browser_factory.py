@@ -39,8 +39,30 @@ class BrowserFactory:
         if hasattr(self._thread_local, "context"):
             try:
                 browser = self._thread_local.browser
+                context = self._thread_local.context
+                # 持久化模式：launch_persistent_context 返回的 context.browser 恒为 None，
+                # browser.is_connected() 永远为 False，须按持久化标记单独探活。
+                # N3 修复：原实现用 `context.pages` 访问探活，但 Playwright 的 pages
+                # 是纯属性（mapping.from_impl_list(self._impl_obj.pages)），context
+                # 关闭后返回空列表而不抛异常，恒被误判为有效。内部实现
+                # playwright._impl._browser_context.BrowserContext 提供可靠的
+                # is_closed()（基于 _closing_or_closed 标志），经 _impl_obj 访问。
+                if getattr(self._thread_local, "is_persistent", False):
+                    impl = getattr(context, "_impl_obj", None)
+                    closed = None
+                    if impl is not None:
+                        is_closed = getattr(impl, "is_closed", None)
+                        if callable(is_closed):
+                            closed = bool(is_closed())
+                    if closed is None:
+                        # 兜底：底层连接已停止亦视为失效
+                        connection = getattr(impl, "_connection", None)
+                        stopped = getattr(connection, "is_stopped", None)
+                        closed = bool(stopped()) if callable(stopped) else False
+                    if not closed:
+                        return self._thread_local.playwright, None, context
                 if browser is not None and browser.is_connected():
-                    return self._thread_local.playwright, browser, self._thread_local.context
+                    return self._thread_local.playwright, browser, context
             except Exception:
                 pass
             try:
@@ -169,6 +191,8 @@ class BrowserFactory:
             self._thread_local.browser = browser
             self._thread_local.context = context
             self._thread_local.profile_dir = profile_dir
+            # 持久化标记：持久模式 True（复用判断走 context 探活），普通模式 False
+            self._thread_local.is_persistent = use_persistent_context
             
             with self._resources_lock:
                 self._active_resources.append((p, browser, context, profile_dir))
@@ -177,13 +201,10 @@ class BrowserFactory:
             
         except Exception as e:
             logger.error("创建浏览器上下文失败: %s", e)
-            # 清理已创建的资源
-            if context:
-                context.close()
-            if browser:
-                browser.close()
-            if p:
-                p.stop()
+            # 统一走 _cleanup_resources 清理已创建的资源：内部 _safe_close
+            # 对每步关闭操作有异常保护，且负责删除已创建的 profile_dir，
+            # 避免清理中断留下残留目录或裸抛二级异常
+            self._cleanup_resources(p, browser, context, profile_dir)
             raise
 
     def _cleanup_resources(self, p, browser, context, profile_dir):
@@ -246,10 +267,10 @@ class BrowserFactory:
             ]
                 
         # 清除线程本地属性
-        for attr in ["playwright", "browser", "context", "profile_dir"]:
+        for attr in ["playwright", "browser", "context", "profile_dir", "is_persistent"]:
             if hasattr(self._thread_local, attr):
                 delattr(self._thread_local, attr)
-                
+
         # 清除代理绑定
         try:
             from utils.proxy_manager import get_proxy_manager
@@ -293,7 +314,7 @@ class BrowserFactory:
             self._cleanup_resources(p, browser, context, profile_dir)
             
         # 清除当前线程的线程本地属性
-        for attr in ["playwright", "browser", "context", "profile_dir"]:
+        for attr in ["playwright", "browser", "context", "profile_dir", "is_persistent"]:
             if hasattr(self._thread_local, attr):
                 delattr(self._thread_local, attr)
                 

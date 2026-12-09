@@ -198,85 +198,97 @@ class PDFBackfiller:
         return None
 
     def process_record(self, record: dict) -> bool:
-        """处理单条记录：生成 PDF（含多轮重试与代理轮换），上传 R2，更新 Supabase"""
-        rec_id = record.get('id')
-        title = record.get('title') or 'untitled'
-        url = record.get('url') or ''
-        # 提取规范的 YYYY-MM-DD 发布日期
-        import re
-        raw_time = record.get('publish_time') or ''
-        if not raw_time or 'unknown' in str(raw_time).lower():
-            raw_time = record.get('created_at') or ''
-        
-        m_date = re.search(r'\b(20\d{2}-\d{2}-\d{2})\b', str(raw_time))
-        if m_date:
-            publish_date = m_date.group(1)
-        else:
-            publish_date = datetime.now().strftime('%Y-%m-%d')
+        """处理单条记录：生成 PDF（含多轮重试与代理轮换），上传 R2，更新 Supabase
 
-        source = record.get('source') or 'unknown'
+        线程资源清理说明：Playwright 资源只能在创建它的线程内销毁，
+        故在本方法最外层 try/finally 中统一清理，保证成功路径与失败路径
+        均由创建资源的 worker 线程自行释放，避免浏览器资源残留。
+        """
+        try:
+            rec_id = record.get('id')
+            title = record.get('title') or 'untitled'
+            url = record.get('url') or ''
+            # 提取规范的 YYYY-MM-DD 发布日期
+            import re
+            raw_time = record.get('publish_time') or ''
+            if not raw_time or 'unknown' in str(raw_time).lower():
+                raw_time = record.get('created_at') or ''
 
-        if not url:
-            with self.lock:
-                self.processed += 1
-                self.failed += 1
-            return False
-
-        # dict.get 的默认值会被急切求值，导致每条记录都无谓构造一次 PDFRenderConfig
-        config_item = CONFIG_MAP.get(source) or PDFRenderConfig()
-        success = False
-
-        r2_path = self._generate_pdf_with_retry(
-            url=url,
-            publish_date=publish_date,
-            title=title,
-            source=source,
-            config_item=config_item
-        )
-
-        if r2_path:
-            # 更新 Supabase 记录中的 pdf_path (带重试)
-            for attempt in range(3):
-                try:
-                    update_resp = self.db.client.table('resources').update({'pdf_path': r2_path}).eq('id', rec_id).execute()
-                    # PostgREST 的 count 只有显式请求时才填充，默认恒为 None；
-                    # 旧判断 `count is None` 会把 0 行更新（id 不存在 / RLS 拒绝）也当成成功。
-                    if update_resp.data:
-                        success = True
-                    else:
-                        logger.warning("[-] 更新 Supabase 未命中任何记录 ID=%s（PDF 已上传但未关联）", rec_id)
-                    break
-                except Exception as upd_err:
-                    if attempt < 2:
-                        time.sleep(1.5)
-                    else:
-                        logger.warning("[-] 更新 Supabase 失败 ID=%s: %s", rec_id, upd_err)
-
-        with self.lock:
-            self.processed += 1
-            if success:
-                self.success += 1
+            m_date = re.search(r'\b(20\d{2}-\d{2}-\d{2})\b', str(raw_time))
+            if m_date:
+                publish_date = m_date.group(1)
             else:
-                self.failed += 1
+                publish_date = datetime.now().strftime('%Y-%m-%d')
 
-            now = time.time()
-            elapsed = max(0.1, now - self.start_time)
-            speed = self.processed / elapsed
-            remaining = self.total - self.processed
-            eta = remaining / speed if speed > 0 else 0
-            pct = (self.processed / self.total * 100) if self.total > 0 else 0
+            source = record.get('source') or 'unknown'
 
-            status_char = "✓" if success else "✗"
-            logger.info(
-                "[%s] [%d/%d] (%5.1f%%) 成功:%d 失败:%d | 速度: %.1f/s 剩余: %.0fs | ID=%s %s -> %s",
-                status_char, self.processed, self.total, pct, self.success, self.failed,
-                speed, eta, rec_id, source, r2_path or "FAILED"
+            if not url:
+                with self.lock:
+                    self.processed += 1
+                    self.failed += 1
+                return False
+
+            # dict.get 的默认值会被急切求值，导致每条记录都无谓构造一次 PDFRenderConfig
+            config_item = CONFIG_MAP.get(source) or PDFRenderConfig()
+            success = False
+
+            r2_path = self._generate_pdf_with_retry(
+                url=url,
+                publish_date=publish_date,
+                title=title,
+                source=source,
+                config_item=config_item
             )
 
-        if self.delay > 0:
-            time.sleep(self.delay)
+            if r2_path:
+                # 更新 Supabase 记录中的 pdf_path (带重试)
+                for attempt in range(3):
+                    try:
+                        update_resp = self.db.client.table('resources').update({'pdf_path': r2_path}).eq('id', rec_id).execute()
+                        # PostgREST 的 count 只有显式请求时才填充，默认恒为 None；
+                        # 旧判断 `count is None` 会把 0 行更新（id 不存在 / RLS 拒绝）也当成成功。
+                        if update_resp.data:
+                            success = True
+                        else:
+                            logger.warning("[-] 更新 Supabase 未命中任何记录 ID=%s（PDF 已上传但未关联）", rec_id)
+                        break
+                    except Exception as upd_err:
+                        if attempt < 2:
+                            time.sleep(1.5)
+                        else:
+                            logger.warning("[-] 更新 Supabase 失败 ID=%s: %s", rec_id, upd_err)
 
-        return success
+            with self.lock:
+                self.processed += 1
+                if success:
+                    self.success += 1
+                else:
+                    self.failed += 1
+
+                now = time.time()
+                elapsed = max(0.1, now - self.start_time)
+                speed = self.processed / elapsed
+                remaining = self.total - self.processed
+                eta = remaining / speed if speed > 0 else 0
+                pct = (self.processed / self.total * 100) if self.total > 0 else 0
+
+                status_char = "✓" if success else "✗"
+                logger.info(
+                    "[%s] [%d/%d] (%5.1f%%) 成功:%d 失败:%d | 速度: %.1f/s 剩余: %.0fs | ID=%s %s -> %s",
+                    status_char, self.processed, self.total, pct, self.success, self.failed,
+                    speed, eta, rec_id, source, r2_path or "FAILED"
+                )
+
+            if self.delay > 0:
+                time.sleep(self.delay)
+
+            return success
+        finally:
+            # 无论成功或失败，都由创建资源的当前线程彻底释放浏览器资源
+            try:
+                browser_factory.destroy_thread_resources()
+            except Exception as clean_err:
+                logger.warning("[-] 工作线程清理浏览器资源异常: %s", clean_err)
 
     def run(self, records: list):
         """多线程批量补全"""
@@ -295,17 +307,6 @@ class PDFBackfiller:
                     future.result()
                 except Exception as e:
                     logger.error("[-] 线程池任务未捕获异常: %s", e)
-            # Playwright 资源只能在创建它的线程内销毁，必须让各 worker
-            # 自行清理；主线程跨线程调用会失败并留下 Chromium 驱动进程。
-            clean_futures = [
-                executor.submit(browser_factory.destroy_thread_resources)
-                for _ in range(self.max_workers * 2)
-            ]
-            for future in clean_futures:
-                try:
-                    future.result()
-                except Exception as e:
-                    logger.warning("[-] 工作线程清理浏览器资源异常: %s", e)
 
         # 兜底清理主线程资源
         try:

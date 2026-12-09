@@ -698,9 +698,8 @@ def _darklyn_is_recovered(failed_hashes: List[str], probe_count: int = 3) -> boo
     test_sample = failed_hashes[:probe_count]
     for h in test_sample:
         code, size = _darklyn_probe(h)
+        # 仅 200 且返回真实 size 才算恢复信号；500（哈希不存在）等任何非 200 均不计入
         if code == 200 and size and size != FAKE_SIZE:
-            ok_count += 1
-        elif code == 500:
             ok_count += 1
     threshold = max(1, len(test_sample) // 2 + 1)
     return ok_count >= threshold
@@ -722,16 +721,27 @@ def _darklyn_run_watchdog(db_path: str, concurrency: int = 3, interval: int = 60
         _darklyn_log("没有需要重试的磁力条目，看门狗直接退出", prefix="watchdog")
         return
 
-    while True:
+    # N10 修复：看门狗增加最大探测轮次与总时长上限，避免服务长期不恢复时
+    # 无限循环占用 Web 任务槽位。默认最多 144 轮 / 24 小时（按 600 秒间隔）。
+    max_rounds = 144
+    max_seconds = 24 * 3600
+    started_at = time.monotonic()
+    for round_idx in range(1, max_rounds + 1):
+        if time.monotonic() - started_at > max_seconds:
+            _darklyn_log("看门狗已达到总时长上限，安全退出", prefix="watchdog")
+            break
         try:
             if _darklyn_is_recovered(failed):
-                _darklyn_log(f"检测到服务已恢复, 开始执行抓取 (并发 {concurrency}) ...", prefix="watchdog")
+                _darklyn_log(f"检测到服务已恢复(第 {round_idx} 轮), 开始执行抓取 (并发 {concurrency}) ...", prefix="watchdog")
                 _darklyn_run_fetch(db_path=db_path, limit=limit, concurrency=concurrency, retry=True)
                 _darklyn_log("抓取完成，开始写回数据库 ...", prefix="watchdog")
                 _darklyn_apply_to_db(db_path=db_path)
                 _darklyn_log("写库完成, 看门狗任务结束退出", prefix="watchdog")
                 return
-            _darklyn_log(f"服务未恢复(返回假种子或不可达), 将在 {interval} 秒后再次探测", prefix="watchdog")
+            if round_idx >= max_rounds:
+                _darklyn_log(f"服务未恢复，已达最大探测轮次 {max_rounds}，安全退出", prefix="watchdog")
+                break
+            _darklyn_log(f"服务未恢复(返回假种子或不可达, 第 {round_idx}/{max_rounds} 轮), 将在 {interval} 秒后再次探测", prefix="watchdog")
             time.sleep(interval)
         except KeyboardInterrupt:
             _darklyn_log("收到中断信号，看门狗已安全退出", prefix="watchdog")

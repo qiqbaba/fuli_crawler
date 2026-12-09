@@ -14,7 +14,7 @@ import os
 import sys
 from typing import Any, Dict
 
-from .registry import TOOLS, normalize_params
+from .registry import TOOLS, _is_allowed_path, normalize_params
 
 # 现有 CLI 中存在 input() 交互；后台任务一律默认拒绝确认，避免挂死或误执行
 builtins.input = lambda *args, **kwargs: "n"
@@ -218,6 +218,11 @@ def _export_links(params: Dict[str, Any]) -> int:
         return 1
     if not dst.lower().endswith(".db"):
         print("[导出] 目标路径必须以 .db 结尾")
+        return 1
+    # 防御纵深：任务创建阶段的白名单校验之后，写盘前对最终 dst 再做一次
+    # realpath 白名单校验；非白名单内直接抛异常记任务失败，杜绝任意路径写文件。
+    if not _is_allowed_path(dst):
+        print(f"[导出] 目标路径不在允许的目录内，已拒绝写入: {dst}")
         return 1
     try:
         same_file = os.path.samefile(src, dst)
