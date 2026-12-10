@@ -1861,7 +1861,6 @@ class DomainRotationMixin:
                 return page.content()
             except Exception as e:
                 self.log.error("[-] Playwright 访问主站 %s 异常: %s", self.main_domain, e)
-                self._destroy_thread_resources()
                 return None
             finally:
                 if page:
@@ -1869,6 +1868,15 @@ class DomainRotationMixin:
                         page.close()
                     except Exception:
                         pass
+                # N2 残留修复：此线程池为一次性创建，worker 线程不跨调用复用，
+                # 必须在该 worker 自身 finally 中清理浏览器资源。原实现向线程池
+                # 批量提交 4 个 destroy_thread_resources，领取线程不确定，导致
+                # 部分 worker 的 Chromium / 临时 profile 残留。
+                try:
+                    from utils.browser_factory import browser_factory
+                    browser_factory.destroy_thread_resources()
+                except Exception as e:
+                    self.log.warning("域名解析工作线程清理浏览器资源失败: %s", e)
  
         try:
             with ThreadPoolExecutor(max_workers=2) as executor:
@@ -1885,19 +1893,10 @@ class DomainRotationMixin:
                                     # 注意：as_completed 不会取消其它 future，我们只是优先使用先到的结果
                                     break
                 finally:
-                    # 在线程池关闭前，提交清理任务给工作线程
-                    from utils.browser_factory import browser_factory
-                    clean_futures = []
-                    for _ in range(4):
-                        try:
-                            clean_futures.append(executor.submit(browser_factory.destroy_thread_resources))
-                        except Exception:
-                            pass
-                    for fut in clean_futures:
-                        try:
-                            fut.result()
-                        except Exception as e:
-                            self.log.warning("域名解析工作线程自助清理资源失败: %s", e)
+                    # N2 残留修复：浏览器资源已由 _pw_fetch 在自身 finally 中清理，
+                    # 不再向线程池批量提交 destroy_thread_resources（领取线程不确定、
+                    # 部分 worker 资源残留）。
+                    pass
         finally:
             # 工作线程已在自己的上下文中完成清理，主线程无需也无法跨线程清理
             pass

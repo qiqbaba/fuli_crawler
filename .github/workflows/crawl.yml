@@ -87,6 +87,8 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: temp_profiles/
+          # actions/cache/restore@v6.x 强制要求 key；精确键未命中时会自动回退到 restore-keys 前缀
+          key: proxy-cache-latest
           # 恢复键写完整保存键无法命中历史缓存（每次 run_id 不同），
           # 这里故意只使用前缀回退命中最近一次保存的 proxy-cache-*
           restore-keys: |
@@ -187,6 +189,8 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: temp_profiles/
+          # actions/cache/restore@v6.x 强制要求 key；精确键未命中时会自动回退到 restore-keys 前缀
+          key: proxy-cache-latest
           # 与 fetch_proxies job 的恢复步骤同理：仅靠前缀回退命中最近的共享缓存
           restore-keys: |
             proxy-cache-
@@ -319,6 +323,8 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: temp_profiles/
+          # actions/cache/restore@v6.x 强制要求 key；精确键未命中时会自动回退到 restore-keys 前缀
+          key: proxy-cache-latest
           # 与 fetch_proxies job 的恢复步骤同理：仅靠前缀回退命中最近的共享缓存
           restore-keys: |
             proxy-cache-
