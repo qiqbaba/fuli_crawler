@@ -48,13 +48,25 @@ class GcbtCrawler(PlaywrightBaseCrawler):
         2026-12 起 gcbt.net 全站返回 Cloudflare 520（源站故障），
         继续抓取只会连续 5 页网络失败并触发熔断，把 GitHub Action 标红。
         这里先做健康检查，源站恢复后再正常抓取。
+
+        代理策略与正式抓取 _http_get 保持一致：前 attempts-1 次走代理池
+        （每轮不同出口 IP），仅最后一次降级直连兜底。原实现全程裸直连，会被
+        WAF 按 CI runner 单一机房 IP 一致拦截（403），把"IP 被拦"误判成
+        "站点挂了"而提前放弃抓取。
         """
+        from config import get_effective_proxy
         for i in range(attempts):
+            is_last = (i == attempts - 1)
+            proxies = None if is_last else get_effective_proxy(source=self.source_name)
+            if is_last and i > 0:
+                self.log.warning("[gcbt] 前 %s 次代理探测失败，健康检查末次切换直连兜底", i)
             try:
-                r = requests.get(self.base_url, impersonate="chrome120", timeout=(4, 15))
+                r = requests.get(self.base_url, impersonate="chrome120",
+                                 timeout=(4, 15), proxies=proxies)
                 if r.status_code == 200:
                     return True
-                self.log.warning("[-] 站点健康检查返回 HTTP %s (%s/%s)", r.status_code, i + 1, attempts)
+                self.log.warning("[-] 站点健康检查返回 HTTP %s (代理=%s, %s/%s)",
+                                 r.status_code, (proxies or {}).get("http", "直连"), i + 1, attempts)
             except Exception as e:
                 self.log.warning("[-] 站点健康检查异常 (%s/%s): %s", i + 1, attempts, e)
             if i < attempts - 1:
