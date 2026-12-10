@@ -42,7 +42,7 @@ class GcbtCrawler(PlaywrightBaseCrawler):
 
     # _http_get 继承自 BaseCrawler，无需重复实现
 
-    def _site_available(self, attempts=3):
+    def _site_available(self, attempts=6):
         """探测站点是否可用。
 
         2026-12 起 gcbt.net 全站返回 Cloudflare 520（源站故障），
@@ -53,8 +53,16 @@ class GcbtCrawler(PlaywrightBaseCrawler):
         （每轮不同出口 IP），仅最后一次降级直连兜底。原实现全程裸直连，会被
         WAF 按 CI runner 单一机房 IP 一致拦截（403），把"IP 被拦"误判成
         "站点挂了"而提前放弃抓取。
+
+        代理探测失败（SOCKS 连接被关 / 连接超时）时立即 report_failure，
+        让坏代理尽快降到熔断阈值（fail_count>=2 或 score<=-3）后从池中剔除，
+        下一轮重抽即可拿到更可能可用的代理，避免连续抽到死代理直接放弃。
         """
-        from config import get_effective_proxy
+        from config import get_effective_proxy, is_proxy_manager_enabled
+        from utils.proxy_manager import get_proxy_manager
+
+        proxy_manager = get_proxy_manager() if is_proxy_manager_enabled() else None
+
         for i in range(attempts):
             is_last = (i == attempts - 1)
             proxies = None if is_last else get_effective_proxy(source=self.source_name)
@@ -64,11 +72,20 @@ class GcbtCrawler(PlaywrightBaseCrawler):
                 r = requests.get(self.base_url, impersonate="chrome120",
                                  timeout=(4, 15), proxies=proxies)
                 if r.status_code == 200:
+                    if proxies and proxy_manager:
+                        proxy_manager.report_success(proxies.get("http", ""), source=self.source_name)
                     return True
                 self.log.warning("[-] 站点健康检查返回 HTTP %s (代理=%s, %s/%s)",
                                  r.status_code, (proxies or {}).get("http", "直连"), i + 1, attempts)
             except Exception as e:
                 self.log.warning("[-] 站点健康检查异常 (%s/%s): %s", i + 1, attempts, e)
+                # 代理通道本身失败（SOCKS 关连接 / 超时 / 拒绝）时汇报失败，
+                # 推动坏代理快速熔断出池，减少后续重抽仍命中死代理的概率。
+                if proxies and proxy_manager and proxies.get("http"):
+                    try:
+                        proxy_manager.report_failure(proxies["http"], source=self.source_name)
+                    except Exception:
+                        pass
             if i < attempts - 1:
                 time.sleep(5)
         return False
