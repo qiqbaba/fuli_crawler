@@ -6,8 +6,8 @@ permissions:
 
 on:
   schedule:
-    # 北京时间 01:00 = UTC 17:00（前一天）
-    - cron: '0 17 * * *'
+    # 北京时间 00:27 = UTC 16:27（前一天）
+    - cron: '27 16 * * *'
   workflow_dispatch:
     inputs:
       crawler:
