@@ -25,6 +25,9 @@ COMMON_AD_URL_PATTERNS = [
     r'(?:hm\.baidu|posbaidu|cpro\.baidu)',
     r'(?:tanx|alimama|mmstat)\.com',
     r'(?:qzs\.qq|qq\.com)/ad',
+    r'histats\.com',
+    r'antique-jacket\.com',
+    r'improperscrubbedvendor\.com',
 ]
 
 # 新型博彩广告：页面顶部的全宽 <a><img> 横幅，旧的固定高度选择器无法匹配。
@@ -32,16 +35,21 @@ COMMON_AD_URL_PATTERNS = [
 GAMBLING_AD_URL_PATTERNS = [
     r'\bok\.\d+\.cc\b',
     r'\b\d+\.cc:\d+/88\.html',
-    r'\b(?:607|5538|3641|40|20|079|2080489|4080387|6077394|553880604)\.cc\b',
-    r'\b(?:5538|3641)\.com\b',
-    r'\b9929\.tv\b',
+    r'\b(?:607|5538|3641|40|20|079|9264|2080489|4080387|6077394|553880604)\.cc\b',
+    r'\b(?:5538|3641|9264)\.com\b',
+    r'\b(?:9929|3399)\.tv\b',
     r'hot\d+\.shop',
     r'rydsbj\.com/ry\d+',
     r'n8p9zk\.com',
     r'uidrvyc\.cn',
     r'ebjg6ty6\.cyou',
     r'gtjinshangshoppingcenter',
-    r'(?:\?|&)channelCode=(?:med|mfd)',
+    r'aiforco\.com',
+    r'3sni3o\.com',
+    r'269rmemu\.cyou',
+    r'keystonex3\.academy',
+    r'onekeypro1\.academy',
+    r'(?:\?|&)channelCode=(?:med|mfd|ypdsbt)',
 ]
 
 AD_URL_PATTERNS = COMMON_AD_URL_PATTERNS + GAMBLING_AD_URL_PATTERNS
@@ -593,45 +601,16 @@ TEMPLATE_SITE_SOURCES = (
 )
 
 TEMPLATE_SITE_AD_SELECTORS = [
-    'div[style*="height:60px"]',
-    'div[style*="height:55px"]',
-    'div[style*="height:70px"]',
-    '#bottom_float',
-    '.bottom_float',
-    '.layui-layer',
-    '.layui-layer-shade',
-    '[id*="layui-layer"]',
-    '.modal',
-    '.modal-backdrop',
-    '.swal-overlay',
-    '.swal-modal',
-    '.swal2-container',
-]
-
-_TEMPLATE_SITE_AD_JS = r"""() => {
-    // 旧版 iframe / 固定高度广告 / 底飘
-    document.querySelectorAll('iframe').forEach(el => el.remove());
-    const adDivs = document.querySelectorAll('div[style*="height:60px"], div[style*="height:55px"], div[style*="height:70px"]');
-    adDivs.forEach(div => div.remove());
-    const bottomFloat = document.getElementById('bottom_float') || document.querySelector('.bottom_float');
-    if (bottomFloat) bottomFloat.remove();
-}"""
-
-_DATANG_AD_JS = r"""() => {
-    // 旧逻辑只清理 .breadcrumbs 之前的 .gs-isgood，新版布局把广告移到了下载区/页脚
-    document.querySelectorAll('.gs-isgood').forEach(el => {
-        if (!el.textContent.includes('永久')) el.remove();
-    });
-    const adDivs = document.querySelectorAll('div[style*="height:60px"], div[style*="height:55px"]');
-    adDivs.forEach(div => div.remove());
-    const bottomFloat = document.getElementById('bottom_float');
-    if (bottomFloat) bottomFloat.remove();
-}"""
-
-_DASHEN_AD_SELECTORS = [
+    '#hf-wrapper', '.hf-outer',
     '.hf-container', '#hf-container', '.hf-link', '.hf-img',
+    '[class^="pic_j"]', '[class*=" pic_j"]',
+    '#icon-wrapper', '#icon-container', '.partner-zone',
     '.dp-container', '#dp-container', '.dp-link', '.dp-img',
-    '.partner-grid', '.partner-links', '.site-footer', 'footer.site-footer',
+    '.partner-grid', '.partner-links', '.M-PartnerGrid',
+    'footer', '#footer', '.footer', '.site-footer', 'footer.site-footer',
+    '.C-Footer', '.F-Links',
+    '.friend-links', '.friend_links', '.footer-links', '.flink-grid', '.flink-box',
+    '.footer-contact', '.footer_contact',
     'div[style*="height:60px"]', 'div[style*="height:140px"]', 'div[style*="height:150px"]',
     'div[style*="height:55px"]', 'div[style*="height:70px"]', 'div[style*="height:80px"]',
     'div[style*="height:95px"]', '#bottom_float', '.bottom_float',
@@ -639,27 +618,63 @@ _DASHEN_AD_SELECTORS = [
     '.modal', '.modal-backdrop', '.swal-overlay', '.swal-modal', '.swal2-container',
 ]
 
-_DASHEN_AD_JS = r"""() => {
+# 集群站点（dashen / datang / taose / tanhua / jingpin / jingpin_toupai / mianfei_guochan / madou）
+# 共用统一的结构化清理逻辑；注意不可按 .gs-isgood 文本反选删除，因为新版布局正文主卡片也使用 .gs-isgood。
+_CLUSTER_AD_JS = r"""() => {
     document.querySelectorAll('iframe').forEach(el => el.remove());
-    document.querySelectorAll('.hf-container, #hf-container, .hf-link, .hf-img, .dp-container, #dp-container, .dp-link, .dp-img').forEach(el => el.remove());
-    document.querySelectorAll('.partner-grid, .partner-links').forEach(el => {
-        const card = el.closest('.info-card') || el;
-        card.remove();
+    document.querySelectorAll(
+        '#hf-wrapper, .hf-outer, .hf-container, #hf-container, .hf-link, .hf-img, ' +
+        '[class^="pic_j"], [class*=" pic_j"], ' +
+        '#icon-wrapper, #icon-container, .partner-zone, .dp-container, #dp-container, .dp-link, .dp-img'
+    ).forEach(el => el.remove());
+    document.querySelectorAll('.partner-grid, .partner-links, .M-PartnerGrid').forEach(el => {
+        const card = el.closest('.info-card');
+        if (card && !card.querySelector('a[href^="magnet:"]') && !card.textContent.includes('影片预览')) {
+            card.remove();
+        } else {
+            el.remove();
+        }
     });
-    document.querySelectorAll('.site-footer, footer.site-footer').forEach(el => el.remove());
-    const adDivs = document.querySelectorAll('div[style*="height:60px"], div[style*="height:140px"], div[style*="height:150px"], div[style*="height:55px"], div[style*="height:70px"], div[style*="height:80px"], div[style*="height:95px"]');
-    adDivs.forEach(div => div.remove());
+    document.querySelectorAll('.flink-box').forEach(el => {
+        const sec = el.closest('.sec-block');
+        if (sec && !sec.textContent.includes('下载') && !sec.textContent.includes('猜你想看')) {
+            sec.remove();
+        } else {
+            el.remove();
+        }
+    });
+    document.querySelectorAll(
+        'footer, #footer, .footer, .site-footer, footer.site-footer, .C-Footer, .F-Links, ' +
+        '.friend-links, .friend_links, .footer-links, .flink-grid, .footer-contact, .footer_contact'
+    ).forEach(el => el.remove());
+    document.querySelectorAll(
+        'div[style*="height:60px"], div[style*="height:140px"], div[style*="height:150px"], ' +
+        'div[style*="height:55px"], div[style*="height:70px"], div[style*="height:80px"], div[style*="height:95px"]'
+    ).forEach(div => div.remove());
     const bottomFloat = document.getElementById('bottom_float') || document.querySelector('.bottom_float');
     if (bottomFloat) bottomFloat.remove();
     document.querySelectorAll('.layui-layer, .layui-layer-shade, [id*="layui-layer"], .modal, .modal-backdrop, .swal-overlay, .swal-modal, .swal2-container').forEach(el => el.remove());
 }"""
 
+_TEMPLATE_SITE_AD_JS = _CLUSTER_AD_JS
+_DATANG_AD_JS = _CLUSTER_AD_JS
+_DASHEN_AD_SELECTORS = list(TEMPLATE_SITE_AD_SELECTORS)
+_DASHEN_AD_JS = _CLUSTER_AD_JS
+
 _GCBT_AD_SELECTORS = [
+    'iframe',
+    '.gcbt-top-announcement',
+    '.page-tools',
     '.layui-layer', '.layui-layer-shade',
     '.modal', '.modal-backdrop',
     '.swal-overlay', '.swal-modal', '.swal2-container',
     '[id*="layui-layer"]',
 ]
+
+_GCBT_AD_JS = r"""() => {
+    document.querySelectorAll('iframe, .gcbt-top-announcement, .page-tools').forEach(el => el.remove());
+    document.querySelectorAll('a[href*="antique-jacket"], a[href*="improperscrubbedvendor"]').forEach(el => el.remove());
+}"""
 
 _SEJU_AD_SELECTORS = [
     'aside.sidebar',
@@ -693,6 +708,7 @@ def build_pdf_render_config(source):
             need_lazy_scroll=True,
             emulate_media="screen",
             ad_selectors=list(_GCBT_AD_SELECTORS),
+            ad_block_js=_GCBT_AD_JS,
         )
     if source == "seju":
         return PDFRenderConfig(
