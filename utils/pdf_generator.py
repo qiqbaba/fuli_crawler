@@ -2,7 +2,7 @@ import os
 import time
 import urllib.parse
 
-from config import PDF_BASE_DIR
+from config import get_pdf_base_dir
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -142,16 +142,27 @@ class PDFGenerator:
         """空方法，用于向后兼容"""
         pass
 
+    @staticmethod
+    def _register_page_route(page, handler):
+        """注册本次生成专属路由，并保存精确注销所需的引用。
+
+        Playwright 的 page.route() 在不同版本中可能返回注销句柄而非 handler，
+        因此同时保存传入的 handler 与返回值；注销时优先用 page.unroute(pattern, handler)，
+        仅在该调用失败时用返回值兜底，确保不会清除调用方注册的其它路由。
+        """
+        route_handle = page.route("**/*", handler)
+        return ("**/*", handler, route_handle)
+
     def _normalize_date_and_year(self, publish_date):
         """标准化发布日期与年份，防止出现 Unknown_Year 或不规范路径"""
         import re
         from datetime import datetime
         date_str = str(publish_date or "").strip()
-        m = re.search(r'\b(20\d{2}-\d{2}-\d{2})\b', date_str)
+        m = re.search(r'(?<!\d)(20\d{2}-\d{2}-\d{2})(?!\d)', date_str)
         if m:
             clean_date = m.group(1)
             return clean_date, clean_date.split('-')[0]
-        m_year = re.search(r'\b(20\d{2})\b', date_str)
+        m_year = re.search(r'(?<!\d)(20\d{2})(?!\d)', date_str)
         if m_year:
             year = m_year.group(1)
             today = datetime.now().strftime("%m-%d")
@@ -166,7 +177,7 @@ class PDFGenerator:
             import tempfile
             base = os.path.join(tempfile.gettempdir(), f"{source_name}_pdf")
         else:
-            base = PDF_BASE_DIR
+            base = get_pdf_base_dir()
 
         save_dir = os.path.join(base, year)
         os.makedirs(save_dir, exist_ok=True)
@@ -190,7 +201,12 @@ class PDFGenerator:
         return pdf_path
 
     def _upload_or_return_pdf_path(self, local_path, publish_date, source_name):
-        """统一的 PDF R2 上传与相对路径返回逻辑"""
+        """统一的 PDF R2 上传与相对路径返回逻辑
+
+        H4 修复：启用 R2 后上传失败时不得返回 pdf/{year}/... 本地相对路径——
+        该路径会被主爬虫当作 R2 key 写库，造成云端死链。此时保留本地文件供
+        排障，但返回空串，并在日志中明确说明未写云端路径。
+        """
         if not local_path or not os.path.exists(local_path):
             return None
         publish_date, year = self._normalize_date_and_year(publish_date)
@@ -198,16 +214,13 @@ class PDFGenerator:
             remote_key = f"pdf/{year}/{os.path.basename(local_path)}"
             result = self.r2_uploader.upload_pdf(local_path, remote_key)
             if result:
-                if os.path.exists(local_path):
-                    try:
-                        os.remove(local_path)
-                    except Exception:
-                        pass
+                # 上传成功：upload_pdf 内部已删除本地临时文件
                 return result
-            # 上传失败时保留本地文件，移到持久目录并返回可访问的相对路径
+            # H4：上传失败，保留本地文件用于排障，但绝不返回本地相对路径，
+            # 否则会被 base_crawler 当作 R2 key 写入云端库形成死链。
             import shutil
 
-            fallback_dir = os.path.join(PDF_BASE_DIR, year)
+            fallback_dir = os.path.join(get_pdf_base_dir(), year)
             os.makedirs(fallback_dir, exist_ok=True)
             fallback_path = os.path.join(fallback_dir, os.path.basename(local_path))
             counter = 1
@@ -218,13 +231,53 @@ class PDFGenerator:
                 counter += 1
             try:
                 shutil.move(local_path, fallback_path)
+                logger.warning(
+                    "R2 上传失败，本地 PDF 已保留用于排障: %s；未写入云端路径（不返回本地相对路径）",
+                    fallback_path,
+                )
             except OSError as exc:
-                logger.warning("移动 R2 上传失败文件到持久目录失败: %s", exc)
-                return os.path.abspath(local_path)
-            return f"pdf/{year}/{os.path.basename(fallback_path)}"
+                logger.warning(
+                    "R2 上传失败，且移动本地文件到排障目录失败: %s；文件保留在原位置: %s；未写入云端路径",
+                    exc, local_path,
+                )
+            # 返回空串：调用方据此判定失败，不写入 pdf_path
+            return ""
         else:
             rel_path = f"pdf/{year}/{os.path.basename(local_path)}"
             return rel_path.replace('\\', '/')
+
+    def _load_target_url(self, page, target_url, config):
+        """用指定 page 加载目标 URL（前置访问、超时降级、延迟/懒加载），供两种渲染形态复用。"""
+        if config.pre_access_url:
+            try:
+                # 对于前置访问，使用 domcontentloaded 或 load 即可，没必要用 networkidle 导致超时
+                pre_wait = getattr(config, "wait_until", "load")
+                if pre_wait == "networkidle":
+                    pre_wait = "load"
+                page.goto(config.pre_access_url, timeout=20000, wait_until=pre_wait)
+                time.sleep(1.5)
+            except Exception as e_home:
+                logger.warning("前置访问异常: %s", e_home)
+
+        wait_until_val = getattr(config, "wait_until", "load")
+        goto_args = {"timeout": 30000, "wait_until": wait_until_val}
+        if config.referer:
+            goto_args["referer"] = config.referer
+        try:
+            page.goto(target_url, **goto_args)
+        except Exception as goto_err:
+            if ("timeout" in str(goto_err).lower() or "Timeout" in type(goto_err).__name__) and goto_args.get("wait_until") == "load":
+                logger.warning("页面 goto 超时，降级使用 domcontentloaded 重试: %s", target_url)
+                goto_args["wait_until"] = "domcontentloaded"
+                goto_args["timeout"] = 25000
+                page.goto(target_url, **goto_args)
+            else:
+                raise goto_err
+
+        if config.need_lazy_scroll:
+            self._trigger_lazy_load(page)
+        else:
+            time.sleep(3.0)
 
     def _setup_image_proxy(self, page):
         """在网络层添加图片代理请求拦截器，在 Python 后台下载图片喂给浏览器以绕过防盗链和 GFW"""
@@ -235,9 +288,12 @@ class PDFGenerator:
             def img_router(route):
                 try:
                     req_url = route.request.url
-                    if "plugin/img_layer/data/" in req_url and "?src=" in req_url:
+                    parsed_req = urllib.parse.urlparse(req_url)
+                    query_params = urllib.parse.parse_qs(parsed_req.query, keep_blank_values=True)
+                    src_values = query_params.get("src")
+                    if "plugin/img_layer/data/" in req_url and src_values:
                         try:
-                            real_url = urllib.parse.unquote(req_url.split("?src=")[1])
+                            real_url = urllib.parse.unquote(src_values[0])
                             p_dict = get_effective_proxy(exclusive=True)
                             proxy_url = p_dict.get("http") if p_dict else None
                             headers = {
@@ -256,17 +312,19 @@ class PDFGenerator:
                                 return
                         except Exception as route_err:
                             logger.warning("路由代理图片下载失败: %s", route_err)
-                    route.continue_()
+                    route.fallback()
                 except Exception as ex:
                     logger.warning("路由处理异常: %s", ex)
                     try:
-                        route.continue_()
+                        route.fallback()
                     except Exception:
                         pass
 
-            page.route("**/*", img_router)
+            route_entry = PDFGenerator._register_page_route(page, img_router)
+            return [route_entry]
         except Exception as route_setup_err:
             logger.warning("配置网络拦截路由异常: %s", route_setup_err)
+            return []
 
     def _setup_ad_blocking_route(self, page, config: PDFRenderConfig):
         """
@@ -274,7 +332,7 @@ class PDFGenerator:
         这比事后移除 DOM 更高效——广告资源根本不会下载到浏览器。
         """
         if not config.ad_url_patterns:
-            return
+            return []
         import re
         patterns = [re.compile(p, re.I) for p in config.ad_url_patterns]
         try:
@@ -289,9 +347,11 @@ class PDFGenerator:
             # 注册在图片代理路由之后（Playwright 按后注册先执行）。
             # 放行时必须用 fallback() 交给下一个处理器；continue_() 会直接发往网络，
             # 使先注册的图片代理路由永远收不到请求。
-            page.route("**/*", ad_blocker)
+            route_entry = PDFGenerator._register_page_route(page, ad_blocker)
+            return [route_entry]
         except Exception as e:
             logger.warning("注册广告拦截路由异常: %s", e)
+            return []
 
     def _trigger_lazy_load(self, page):
         """滚动触发页面图片懒加载"""
@@ -378,13 +438,28 @@ class PDFGenerator:
         """
         is_reuse_page = False
         page = None
+        route_page = None
+        registered_routes = []
+        page_to_close = None
         
-        if hasattr(page_or_context, "pdf") and not isinstance(target_url_or_page, str):
+        # M23：先按 hasattr(x, "pdf") 识别 page 对象，再处理 target URL。
+        # 支持三种形态：
+        #   1) (page, page/None)  —— 就地渲染，不 goto
+        #   2) (page, "url")      —— 用已有 page 加载 URL 后渲染（修复静默失败）
+        #   3) (context, "url")   —— 从 context 新建 page 加载 URL 后渲染
+        target_url = None
+        first_is_page = hasattr(page_or_context, "pdf")
+        second_is_page = hasattr(target_url_or_page, "pdf")
+        if first_is_page:
             is_reuse_page = True
             page = page_or_context
-        elif hasattr(target_url_or_page, "pdf"):
+            if isinstance(target_url_or_page, str) and target_url_or_page:
+                target_url = target_url_or_page
+        elif second_is_page:
             is_reuse_page = True
             page = target_url_or_page
+        else:
+            target_url = target_url_or_page
 
         if not publish_date or publish_date == "Unknown_Date":
             from datetime import datetime
@@ -396,17 +471,17 @@ class PDFGenerator:
         try:
             local_path = self._get_pdf_local_tmp_path(publish_date, title, source_name)
             if is_reuse_page:
-                # 先清空可能存在的旧路由，防止路由链式累加和泄漏
-                try:
-                    page.unroute("**/*")
-                except Exception:
-                    pass
-
+                # 复用页面时绝不 unroute("**/*")：那会清空调用方已注册的路由。
+                # 只记录并清理本次 generate_pdf 自己注册的 handler。
+                route_page = page
                 # 挂载图片代理（复用页面也需启用）
                 if config.need_img_proxy:
-                    self._setup_image_proxy(page)
+                    registered_routes.extend(self._setup_image_proxy(page))
                 # 注册广告网络层拦截
-                self._setup_ad_blocking_route(page, config)
+                registered_routes.extend(self._setup_ad_blocking_route(page, config))
+                # M23：page + URL 形态时，先用已有 page 加载目标 URL
+                if target_url:
+                    self._load_target_url(page, target_url, config)
                 # 1. 屏蔽广告
                 self._apply_ad_blocking(page, config)
                 # 2. 模拟排版
@@ -426,49 +501,18 @@ class PDFGenerator:
             else:
                 # 必须从 context 新建 page 并加载 URL
                 context = page_or_context
-                target_url = target_url_or_page
                 page = context.new_page()
+                route_page = page
 
                 # 挂载代理拦截
                 if config.need_img_proxy:
-                    self._setup_image_proxy(page)
+                    registered_routes.extend(self._setup_image_proxy(page))
 
                 # 在 goto 前注册广告网络层拦截，阻止广告资源下载到浏览器
-                self._setup_ad_blocking_route(page, config)
+                registered_routes.extend(self._setup_ad_blocking_route(page, config))
 
-                # 前置访问
-                if config.pre_access_url:
-                    try:
-                        # 对于前置访问，使用 domcontentloaded 或 load 即可，没必要用 networkidle 导致超时
-                        pre_wait = getattr(config, "wait_until", "load")
-                        if pre_wait == "networkidle":
-                            pre_wait = "load"
-                        page.goto(config.pre_access_url, timeout=20000, wait_until=pre_wait)
-                        time.sleep(1.5)
-                    except Exception as e_home:
-                        logger.warning("前置访问异常: %s", e_home)
-
-                # 加载真正的详情页
-                wait_until_val = getattr(config, "wait_until", "load")
-                goto_args = {"timeout": 30000, "wait_until": wait_until_val}
-                if config.referer:
-                    goto_args["referer"] = config.referer
-                try:
-                    page.goto(target_url, **goto_args)
-                except Exception as goto_err:
-                    if ("timeout" in str(goto_err).lower() or "Timeout" in type(goto_err).__name__) and goto_args.get("wait_until") == "load":
-                        logger.warning("页面 goto 超时，降级使用 domcontentloaded 重试: %s", target_url)
-                        goto_args["wait_until"] = "domcontentloaded"
-                        goto_args["timeout"] = 25000
-                        page.goto(target_url, **goto_args)
-                    else:
-                        raise goto_err
-                
-                # 延迟或滚动
-                if config.need_lazy_scroll:
-                    self._trigger_lazy_load(page)
-                else:
-                    time.sleep(3.0)
+                # 前置访问 / 加载目标 URL / 延迟或滚动（统一复用 helper）
+                self._load_target_url(page, target_url, config)
 
                 # 屏蔽广告
                 self._apply_ad_blocking(page, config)
@@ -488,16 +532,7 @@ class PDFGenerator:
                     print_background=True,
                     margin=config.margin
                 )
-                # 关闭页面前移除路由，避免异步路由任务被取消时抛出 CancelledError
-                try:
-                    page.unroute("**/*")
-                except Exception:
-                    pass
-                try:
-                    page.close()
-                except Exception:
-                    pass
-                page = None
+                page_to_close = page
         except Exception as e:
             logger.error("PDF 生成失败: %s", e)
             if local_path and os.path.exists(local_path):
@@ -506,17 +541,44 @@ class PDFGenerator:
                 except OSError:
                     pass
             if page and not is_reuse_page:
-                try:
-                    page.unroute("**/*")
-                except Exception:
-                    pass
-                try:
-                    page.close()
-                except Exception:
-                    pass
+                page_to_close = page
             return ""
+        finally:
+            # 统一在 finally 中只注销本次注册的 handler，异常路径也不会残留闭包。
+            if route_page is not None:
+                for pattern, handler, route_handle in reversed(registered_routes):
+                    try:
+                        route_page.unroute(pattern, handler)
+                    except Exception:
+                        # 兼容 page.route() 返回一次性注销句柄的 Playwright 版本
+                        try:
+                            if hasattr(route_handle, "__exit__"):
+                                route_handle.__exit__(None, None, None)
+                        except Exception:
+                            pass
+            if page_to_close is not None:
+                try:
+                    page_to_close.close()
+                except Exception:
+                    pass
 
-        return self._upload_or_return_pdf_path(local_path, publish_date, source_name)
+        # 上传/路径返回也必须在清理保护内：该函数内部创建的 O_EXCL 临时 PDF
+        # 一旦上传异常就会永久泄漏，这里用 finally 兜底删除。
+        upload_succeeded = False
+        try:
+            result = self._upload_or_return_pdf_path(local_path, publish_date, source_name)
+            upload_succeeded = bool(result)
+            return result
+        finally:
+            # H4：启用 R2 且上传失败时，_upload_or_return_pdf_path 已把文件转入
+            # 排障目录（或明确保留在原路径）并返回空串，此处不得再删除，
+            # 否则排障文件丢失；非 R2 场景仍兜底删除临时文件防止泄漏。
+            if (not upload_succeeded and local_path and os.path.exists(local_path)
+                    and not self.r2_uploader):
+                try:
+                    os.remove(local_path)
+                except OSError:
+                    pass
 
 
 # ---------------------------------------------------------------------------

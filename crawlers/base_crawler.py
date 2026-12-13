@@ -22,6 +22,33 @@ _RETRY_CSV_LOCK = threading.Lock()
 _RETRY_CSV_PATH = os.path.join("logs", "resource_retry_stats.csv")
 
 
+def _safe_format_url_template(template, base, cat="{cat}", page="{page}", positional_order=None):
+    """安全格式化列表 URL 模板，兼容命名/位置占位符与未知占位符。
+
+    CrawlConfig 阶段希望把 {base} 固化、保留 {cat}/{page}；运行阶段则把三者都替换成实际值。
+    positional_order 用于指定纯位置占位符 {} 的填充顺序。
+    """
+    if not template:
+        return ""
+    try:
+        return template.format(base=base, cat=cat, page=page)
+    except (KeyError, ValueError, IndexError):
+        pass
+
+    result = template
+    for placeholder, value in (("{base}", base), ("{cat}", cat), ("{page}", page)):
+        result = result.replace(placeholder, str(value))
+
+    if positional_order is None:
+        positional_order = ("cat", "page") if "{base}" in template else ("base", "cat", "page")
+    values = {"base": base, "cat": cat, "page": page}
+    for key in positional_order:
+        if "{}" not in result:
+            break
+        result = result.replace("{}", str(values[key]), 1)
+    return result
+
+
 def record_resource_retry(source_name: str, title: str, url: str, attempts: int, retry_count: int, status: str, saved_path: str = ""):
     """单独记录每条资源抓取/PDF生成的重试统计数据到 CSV 文件"""
     try:
@@ -76,10 +103,8 @@ class CrawlConfig:
             self.base_domain = self.main_domain
         else:
             self.base_domain = ""
-        self.base_list_url = self.list_url_template.format(
-            base=self.base_domain,
-            cat="{cat}",
-            page="{page}"
+        self.base_list_url = _safe_format_url_template(
+            self.list_url_template, self.base_domain, "{cat}", "{page}"
         )
 
 
@@ -114,6 +139,9 @@ class BaseCrawler:
         self.max_retries = getattr(self.__class__, 'max_retries', 3)
         self.max_pdf_retries = getattr(self.__class__, 'max_pdf_retries', 3)
         self.start_time = None
+        # E4: 被过滤 URL 暂存区，须在事务 commit 成功后统一写入去重库；rollback 时丢弃，避免永久漏抓
+        self._pending_filtered_urls: List[str] = []
+        self._pending_filtered_urls_lock = threading.Lock()
 
     def format_elapsed_time(self, elapsed_seconds: float) -> str:
         """将已用秒数格式化为人类可读的字符串 (例: 5秒, 2分15秒, 1小时05分20秒)"""
@@ -151,6 +179,21 @@ class BaseCrawler:
             headers["Referer"] = base + "/"
         return headers
 
+    def _report_proxy_failure(self, proxies, manager=None, source=None):
+        """上报代理失败：遍历 http/https 等全部代理值，避免坏 https 代理长期滞留在池中。"""
+        if not proxies or not manager:
+            return
+        proxy_values = proxies.values() if isinstance(proxies, dict) else (proxies,)
+        seen = set()
+        for proxy_url in proxy_values:
+            if not proxy_url or proxy_url in seen:
+                continue
+            seen.add(proxy_url)
+            try:
+                manager.report_failure(proxy_url, source=source or self.source_name)
+            except Exception as e:
+                self.log.warning("上报代理失败时出错: %s", e)
+
     def _http_get(self, url, timeout=20, impersonate="chrome120", no_proxy_last=True):
         """通用 HTTP GET 请求，根据 self.max_retries 重试，支持代理自动切换、失败上报与末次直连降级兜底"""
         from config import get_effective_proxy, is_proxy_manager_enabled, get_crawler_proxy
@@ -179,19 +222,22 @@ class BaseCrawler:
                     proxies = get_effective_proxy(source=self.source_name)
 
                 r = requests.get(url, headers=headers, impersonate=impersonate, timeout=req_timeout, proxies=proxies)
-                r.encoding = 'utf-8'
+                # 可疑项修复：尊重响应头/站点实际编码，仅对 ISO-8859-1 这类 curl_cffi 默认
+                # 占位编码做 apparent_encoding 探测，避免 GBK/Big5 站点被强制 UTF-8 解码成乱码。
+                encoding = getattr(r, 'encoding', None)
+                if not encoding or encoding.lower() in ('iso-8859-1', 'latin-1'):
+                    encoding = getattr(r, 'apparent_encoding', None) or 'utf-8'
+                r.encoding = encoding
                 if r.status_code == 200:
                     return r.url, r.text
                 else:
                     self.log.error("HTTP 请求失败 (%s) [第 %s/%s 次尝试]: 状态码 %s", url, attempt, max_retries, r.status_code)
                     if r.status_code in (403, 407, 502, 503, 504) and proxies and proxy_manager:
-                        if "http" in proxies:
-                            proxy_manager.report_failure(proxies["http"], source=self.source_name)
+                        self._report_proxy_failure(proxies, proxy_manager)
             except Exception as e:
                 self.log.error("HTTP 请求异常 (%s) [第 %s/%s 次尝试]: %s", url, attempt, max_retries, e)
                 if proxies and proxy_manager:
-                    if "http" in proxies:
-                        proxy_manager.report_failure(proxies["http"], source=self.source_name)
+                    self._report_proxy_failure(proxies, proxy_manager)
 
             if attempt < max_retries:
                 time.sleep(random.uniform(0.5, 1.5))
@@ -285,26 +331,10 @@ class BaseCrawler:
         url = getattr(self, "base_list_url", "")
         if not url:
             return ""
-        try:
-            return url.format(base=getattr(self, "base_domain", ""), cat=category, page=page_num)
-        except (KeyError, ValueError, IndexError):
-            pass
-        try:
-            return url.format(category, page_num)
-        except Exception:
-            pass
-        res = url
-        if "{base}" in res:
-            res = res.replace("{base}", getattr(self, "base_domain", ""))
-        if "{cat}" in res:
-            res = res.replace("{cat}", str(category))
-        elif "{}" in res:
-            res = res.replace("{}", str(category), 1)
-        if "{page}" in res:
-            res = res.replace("{page}", str(page_num))
-        elif "{}" in res:
-            res = res.replace("{}", str(page_num), 1)
-        return res
+        return _safe_format_url_template(
+            url, getattr(self, "base_domain", ""), category, page_num,
+            positional_order=("cat", "page")
+        )
 
     def fetch_list_page(self, page_num):
         """抓取列表页内容，返回原始页面内容或对象"""
@@ -465,6 +495,7 @@ class BaseCrawler:
 
             # 日语标题预过滤（使用批量检测结果）
             if not is_existing and is_jp_results[idx - 1]:
+                self._stage_filtered_urls([url])
                 if not self.quiet:
                     title_preview = (raw_item.get('title', '') if isinstance(raw_item, dict) else str(raw_item))[:40]
                     self.log.info("[%s] 标题检测为日语，跳过: %s", idx, title_preview)
@@ -473,6 +504,7 @@ class BaseCrawler:
 
             # 番号预过滤（在语言过滤之后进行）
             if not is_existing and self.skip_fanhao and is_fh_results[idx - 1]:
+                self._stage_filtered_urls([url])
                 if not self.quiet:
                     title_preview = (raw_item.get('title', '') if isinstance(raw_item, dict) else str(raw_item))[:40]
                     self.log.info("[%s] 标题检测包含番号，跳过: %s", idx, title_preview)
@@ -575,6 +607,8 @@ class BaseCrawler:
                 for idx, raw_item in items_to_process:
                     res = collected_results.get(idx)
                     if res is None:
+                        # M27: 失败项打断连续已存在链，避免提前早停漏抓新资源
+                        consecutive_subpage_count = 0
                         failed_items.append(raw_item)
                         continue
                     is_existing, data = res
@@ -586,6 +620,8 @@ class BaseCrawler:
                     if data:
                         results_dict[idx] = data
                     elif not is_existing:
+                        # M27: 无有效数据且非已存在的失败项同样重置连续计数
+                        consecutive_subpage_count = 0
                         failed_items.append(raw_item)
 
                 self.log.info("正在关闭线程池...")
@@ -597,6 +633,47 @@ class BaseCrawler:
             self.log.warning("子页面级去重触发早停标记，已完成的结果将继续入库。")
 
         return results_dict, consecutive_subpage_count, early_stop_triggered, failed_items
+
+    def _stage_filtered_urls(self, urls):
+        """将本轮被标题/番号等前置规则过滤的 URL 暂存，等待事务成功后统一标记。"""
+        valid_urls = [url for url in (urls or []) if url]
+        if not valid_urls:
+            return
+        with self._pending_filtered_urls_lock:
+            self._pending_filtered_urls.extend(valid_urls)
+
+    def _flush_pending_filtered_urls(self):
+        """E4: 事务 commit 成功后，将暂存的被过滤 URL 统一写入去重库并清空暂存区。
+
+        去重标记（DynamoDB）不参与本地事务 rollback，必须在确认 commit 成功后才写入，
+        否则 rollback 后这些 URL 会被永久标记为已处理，导致 resume 永久漏抓。
+        """
+        with self._pending_filtered_urls_lock:
+            urls = list(self._pending_filtered_urls)
+        if not urls:
+            return
+        try:
+            self.db_manager.mark_urls_processed(urls, source=self.source_name)
+        except Exception as e:
+            # 标记失败时保留暂存 URL，下次 commit 成功后重试，避免 URL 永久丢失。
+            self.log.warning("标记被过滤 URL 到去重库失败: %s", e)
+            return
+        with self._pending_filtered_urls_lock:
+            for url in urls:
+                try:
+                    self._pending_filtered_urls.remove(url)
+                except ValueError:
+                    pass
+
+    def _discard_pending_filtered_urls(self):
+        """E4: rollback 时丢弃暂存的被过滤 URL，使其下次可被重新抓取。"""
+        with self._pending_filtered_urls_lock:
+            self._pending_filtered_urls.clear()
+
+    def _commit_and_flush_filtered_urls(self):
+        """提交当前事务并刷新已暂存的过滤 URL，避免早停/空页路径漏写去重标记。"""
+        self.db_manager.commit()
+        self._flush_pending_filtered_urls()
 
     def _write_results_to_db(self, results, consecutive_count):
         """写入结果到数据库并更新计数 — 分离自 _crawl_pages 的写入逻辑
@@ -621,7 +698,7 @@ class BaseCrawler:
             is_jp_results = batch_is_japanese(titles)
             filtered_jp = []
             jp_skipped = 0
-            for d, is_jp in zip(results, is_jp_results, strict=True):
+            for d, is_jp in zip(results, is_jp_results):
                 if is_jp:
                     jp_skipped += 1
                     if d.get('url'):
@@ -640,7 +717,7 @@ class BaseCrawler:
             is_fh_results = batch_has_fanhao(titles)
             filtered_fh = []
             fh_skipped = 0
-            for d, is_fh in zip(results, is_fh_results, strict=True):
+            for d, is_fh in zip(results, is_fh_results):
                 if is_fh:
                     fh_skipped += 1
                     if d.get('url'):
@@ -675,9 +752,11 @@ class BaseCrawler:
                 self.log.info("[*] 磁力链接去重过滤掉 %s 条", resource_link_skipped)
             results = filtered_results
 
-        # 将所有被过滤/跳过的数据的 URL 标记到去重库中，避免下次重复抓取详情页
+        # E4: 被过滤/跳过的数据的 URL 先暂存，等外层事务 commit 成功后统一标记到去重库。
+        # DynamoDB 去重标记不参与本地事务 rollback，若在 commit 前写入，rollback 后会导致永久漏抓。
         if filtered_out_urls:
-            self.db_manager.mark_urls_processed(filtered_out_urls, source=self.source_name)
+            with self._pending_filtered_urls_lock:
+                self._pending_filtered_urls.extend(filtered_out_urls)
 
         self.log.info("[*] 正在批量写入 %s 条新纪录到数据库...", len(results))
         if results:
@@ -781,6 +860,7 @@ class BaseCrawler:
                     ins_cnt, db_sk, _, _ = self._write_results_to_db(results, consecutive_count=0)
                     self.log.info("%s ✅ 补救重试列表页第 %s 页成功入库 %s 条新记录", cat_label, page_num, ins_cnt)
                 self.db_manager.commit()
+                self._flush_pending_filtered_urls()
                 # 仅在 commit 成功后计数，避免回滚时虚报入库
                 if results:
                     self.total_inserted_count += ins_cnt
@@ -793,6 +873,7 @@ class BaseCrawler:
                     self.db_manager.rollback()
                 except Exception:
                     pass
+                self._discard_pending_filtered_urls()
 
         # B. 资源子页面补救重试
         if failed_subpage_items:
@@ -820,11 +901,6 @@ class BaseCrawler:
                     if still_failed:
                         remaining_subpages = list(still_failed)
                         self.log.warning("%s ⚠️ 补救重试后仍有 %s 条资源页面抓取失败", cat_label, len(still_failed))
-                    self.db_manager.commit()
-                    # 仅在 commit 成功后计数，避免回滚时虚报入库
-                    if results:
-                        self.total_inserted_count += ins_cnt
-                        self.total_skipped_count += db_sk
                 except Exception as e:
                     remaining_subpages = list(items_to_retry)
                     self.log.error("%s 资源页面补救重试异常: %s", cat_label, e)
@@ -832,6 +908,25 @@ class BaseCrawler:
                         self.db_manager.rollback()
                     except Exception:
                         pass
+                    self._discard_pending_filtered_urls()
+                else:
+                    # 提交与提交后计数拆开：只有 commit 失败才回滚并标记整批失败，
+                    # 避免 commit 成功后的收尾异常把已入库项重新判成失败。
+                    try:
+                        self.db_manager.commit()
+                    except Exception as e:
+                        remaining_subpages = list(items_to_retry)
+                        self.log.error("%s 资源页面补救重试提交失败: %s", cat_label, e)
+                        try:
+                            self.db_manager.rollback()
+                        except Exception:
+                            pass
+                        self._discard_pending_filtered_urls()
+                    else:
+                        self._flush_pending_filtered_urls()
+                        if results:
+                            self.total_inserted_count += ins_cnt
+                            self.total_skipped_count += db_sk
         
         if is_gha:
             print("::endgroup::", flush=True)
@@ -857,7 +952,6 @@ class BaseCrawler:
         failed_subpage_items = []  # 记录抓取失败的资源子页面项
         first_failed_page = None  # 最早出现详情页失败的列表页，用于安全断点
         successful_pages = 0  # 本板块成功解析出条目的页数
-        inserted_before = self.total_inserted_count
         from config import is_local_mode
         is_gha = not is_local_mode()
         # N6：early_break 变量在 M2 修复后已无读取者，初始化与全部赋值一并移除
@@ -930,6 +1024,9 @@ class BaseCrawler:
                 if not items_to_process:
                     self.log.info("页面 %s 所有项均已被跳过。", page_num)
                     self.total_skipped_count += skipped_count
+                    # M2：本页全部被前置/后置规则过滤时同样要提交并 flush，
+                    # 否则早停或最后一页的暂存 URL 会漏写去重库。
+                    self._commit_and_flush_filtered_urls()
                     if class_name is not None:
                         # 与正常处理路径保持一致的保护逻辑：
                         # 断点不得越过本板块已记录的失败列表页或最早失败详情页，否则 --resume 会永久漏抓。
@@ -938,7 +1035,9 @@ class BaseCrawler:
                             safe_next = min(safe_next, min(failed_list_pages))
                         if first_failed_page is not None:
                             safe_next = min(safe_next, first_failed_page)
-                        self._save_page_state(class_name, safe_next)
+                        # M12：非 resume 运行不写断点，尤其不能把 end_page+1 写成完成标记。
+                        if getattr(self, "resume", False) and safe_next <= end_page:
+                            self._save_page_state(class_name, safe_next)
                     if early_stop_triggered or self._check_early_stop_condition(consecutive_count, consecutive_subpage_count):
                         self.log.info("\n[任务结束] 爬虫已追溯到历史抓取位置，安全退出翻页循环。")
                         break
@@ -969,7 +1068,8 @@ class BaseCrawler:
                     db_skipped = 0
 
                 self.log.info("📄 页面 %s 完成 → ✅ 写入 %s 条 | ⏭️ 跳过 %s 条", page_num, inserted_count, skipped_count + db_skipped)
-                self.db_manager.commit()
+                # E4/M2: commit 成功后才把暂存的被过滤 URL 写入去重库
+                self._commit_and_flush_filtered_urls()
                 # 仅在事务提交成功后累计，避免 commit 失败回滚时摘要虚报入库数。
                 self.total_inserted_count += inserted_count
                 self.total_skipped_count += (skipped_count + db_skipped)
@@ -980,7 +1080,10 @@ class BaseCrawler:
                         safe_next = min(safe_next, min(failed_list_pages))
                     if first_failed_page is not None:
                         safe_next = min(safe_next, first_failed_page)
-                    self._save_page_state(class_name, safe_next)
+                    # M12：非 resume 运行不写断点；resume 下也只写页内安全断点，
+                    # end_page+1 完成断点交给循环末尾的最终校正统一处理。
+                    if getattr(self, "resume", False) and safe_next <= end_page:
+                        self._save_page_state(class_name, safe_next)
 
                 if early_stop_triggered or self._check_early_stop_condition(consecutive_count, consecutive_subpage_count):
                     self.log.info("\n[任务结束] 爬虫已追溯到历史抓取位置，安全退出翻页循环。")
@@ -997,6 +1100,8 @@ class BaseCrawler:
                     self.db_manager.rollback()
                 except Exception as rb_e:
                     self.log.warning("回滚事务时出错: %s", rb_e)
+                # E4: rollback 后丢弃暂存的被过滤 URL，确保下次可重新抓取
+                self._discard_pending_filtered_urls()
                 if self._check_circuit_breaker(
                     consecutive_failed_pages, page_num, class_name,
                     is_multi_category=is_multi_category, fail_type="exception"
@@ -1011,15 +1116,14 @@ class BaseCrawler:
             failed_list_pages, failed_subpage_items, max_workers, class_name=class_name
         )
 
-        inserted_delta = self.total_inserted_count - inserted_before
-        # 多板块爬虫：若整个板块没有任何成功解析页、也没有任何入库，
-        # 且仍存在失败页/失败详情，则必须加入 failed_categories，
-        # 否则 run() 会把它误记为 completed_categories（小板块不足熔断阈值时必现）。
+        # 多板块爬虫：只要仍有失败页/失败详情残留，就必须加入 failed_categories，
+        # 否则 run() 会把它误记为 completed_categories（部分成功时尤其明显），
+        # 进而误写完成标记并让 --resume 跳过失败页。
+        # E1: 列表页成功但详情页失败时 successful_pages>0，旧条件会漏判并误标 completed，
+        # 导致 resume 永久漏抓。这里已去掉 successful_pages==0 与零入库限制。
         if (
             class_name is not None
             and is_multi_category
-            and successful_pages == 0
-            and inserted_delta == 0
             and (remaining_list_pages or remaining_subpages)
             and class_name not in self.failed_categories
         ):
@@ -1035,14 +1139,19 @@ class BaseCrawler:
         # 早停/熔断时也必须执行最终校正：
         # 熔断 break 发生在页面级 _save_page_state 之前，若跳过校正，
         # 残留的旧断点可能越过失败页/失败详情，导致 --resume 永久漏抓。
-        if class_name is not None:
-            # 断点不得越过最早未恢复的失败页/失败详情，否则 --resume 会永久漏抓。
-            if remaining_list_pages:
-                safe_next = min(remaining_list_pages)
-            elif first_failed_page is not None and remaining_subpages:
-                safe_next = first_failed_page
-            else:
-                safe_next = end_page + 1
+        # M12：只有 resume 运行才写完成/安全断点；非 resume 不写 end_page+1。
+        if class_name is not None and getattr(self, "resume", False):
+            # E1: 断点不得越过最早未恢复的失败页/失败详情，否则 --resume 会永久漏抓。
+            # 列表页失败与详情页失败并存时，必须同时纳入两类下限，不能只取其中一类。
+            safe_next = end_page + 1
+            has_remaining_failure = bool(remaining_list_pages or remaining_subpages)
+            if has_remaining_failure:
+                candidates = [start_page, safe_next]
+                if remaining_list_pages:
+                    candidates.append(min(remaining_list_pages))
+                if remaining_subpages:
+                    candidates.append(first_failed_page if first_failed_page is not None else start_page)
+                safe_next = min(candidates)
             self._save_page_state(class_name, safe_next)
 
     def _sleep_between_pages(self, no_pdf):
@@ -1155,7 +1264,6 @@ class BaseCrawler:
             self.log.info("[*] 启用无 PDF 渲染模式，将跳过 PDF 生成与图片下载")
 
         self.log.info("[*] 启动 %s 爬虫流程...", self.source_name)
-        self.on_start()
 
         no_early_stop = kwargs.get('no_early_stop', False)
         if no_early_stop:
@@ -1169,6 +1277,9 @@ class BaseCrawler:
             max_workers = self.get_default_max_workers()
 
         try:
+            # E2: on_start 移入 try 内，初始化失败时 finally 仍会调用 on_finish，
+            # 释放已创建的资源并生成摘要，然后重新抛出异常。
+            self.on_start()
             if is_test:
                 self._run_test_mode(start_page)
                 return
@@ -1181,7 +1292,11 @@ class BaseCrawler:
                 all_states = {}
                 if resume:
                     all_states = self.db_manager.load_crawl_state(self.source_name) or {}
-                    all_state = all_states.get("__all__", {})
+                    # H8：数据层会把完成标记以 __all__ 键返回；兼容空值或非字典值，
+                    # 板块循环仍只按 category 取值，天然不会被该键干扰。
+                    all_state = all_states.get("__all__") or {}
+                    if not isinstance(all_state, dict):
+                        all_state = {}
                     if all_state.get("completed", False):
                         try:
                             completed_until = int(all_state.get("page_num") or 0)
@@ -1390,11 +1505,17 @@ class PlaywrightBaseCrawler(BaseCrawler):
                 if page:
                     # 先移除所有路由处理器，避免异步路由任务在 close 时被取消导致 CancelledError
                     try:
-                        page.unroute("**/*")
-                    except Exception:
-                        pass
-                    page.close()
-                    del thread_local.page
+                        try:
+                            page.unroute("**/*")
+                        except Exception:
+                            pass
+                        page.close()
+                    finally:
+                        # close 抛异常时也必须清除线程本地引用，避免后续继续复用已失效 Page。
+                        try:
+                            del thread_local.page
+                        except AttributeError:
+                            pass
                     self.log.info("[+] 已关闭页面资源，保留浏览器供复用")
             except Exception as e:
                 self.log.warning("关闭页面资源失败: %s", e)
@@ -1413,7 +1534,12 @@ class PlaywrightBaseCrawler(BaseCrawler):
         except Exception as e:
             self.log.warning("释放 Playwright 全局资源失败: %s", e)
         
-        self.db_manager.commit()
+        try:
+            self.db_manager.commit()
+            # M2：收尾提交成功后也刷新暂存过滤 URL，覆盖最后一页早停路径。
+            self._flush_pending_filtered_urls()
+        except Exception as e:
+            self.log.warning("收尾提交数据库失败: %s", e)
         super().on_finish()
 
     def _get_thread_resources(self, no_proxy=False):
@@ -1474,18 +1600,25 @@ class PlaywrightBaseCrawler(BaseCrawler):
             config=config
         )
 
+    @staticmethod
+    def _is_page_like_target(target):
+        """判断 PDF 目标是否为 Playwright Page 等会被 destroy 破坏的对象。"""
+        return target is not None and not isinstance(target, str) and (
+            hasattr(target, "pdf") or hasattr(target, "goto")
+        )
+
     def retry_generate_pdf(self, url_or_page, publish_date, title, max_retries=None,
                            destroy_on_retry=True, no_proxy_last=True, after_destroy_cb=None):
         """统一的 PDF 生成重试逻辑
 
         Args:
-            url_or_page: 详情页 URL 或 Playwright Page 对象
+            url_or_page: 详情页 URL、Playwright Page 对象，或每轮返回新目标的可调用工厂
             publish_date: 发布日期
             title: 标题
             max_retries: 最大重试次数 (默认从 self.max_pdf_retries 读取)
             destroy_on_retry: 重试前是否销毁 Playwright 资源 (默认 True)
             no_proxy_last: 最后一次重试是否使用直连 (默认 False)
-            after_destroy_cb: 资源销毁后的回调 (用于 seju 等需要重建页面的场景)
+            after_destroy_cb: 资源销毁后的回调，可返回新的 Page/URL 目标 (用于 seju 等需要重建页面的场景)
 
         Returns:
             PDF 路径 (成功) 或空字符串 (全部失败)
@@ -1498,15 +1631,72 @@ class PlaywrightBaseCrawler(BaseCrawler):
         if max_retries is None:
             max_retries = getattr(self, 'max_pdf_retries', 3)
 
-        target_url = url_or_page if isinstance(url_or_page, str) else getattr(url_or_page, 'url', '')
+        try:
+            initial_target = url_or_page() if callable(url_or_page) else url_or_page
+        except Exception:
+            initial_target = None
+        target_url = initial_target if isinstance(initial_target, str) else (getattr(initial_target, 'url', '') or '')
         last_error = None
+        title_text = str(title or '')
 
         # 标题只打印一次（截断避免过长），后续重试日志用缩进归属显示
-        title_short = (title[:32] + '…') if len(title) > 33 else title
+        title_short = (title_text[:32] + '…') if len(title_text) > 33 else title_text
         self.log.info("[PDF-SAVE] 📄 开始生成: 《%s》 (最多%s次)", title_short, max_retries)
+
+        # M10：可调用目标只在首轮复用 initial_target；只有重试时才重新求值。
+        current_target = initial_target
+        target_invalidated = False
+        is_target_factory = callable(url_or_page)
+
+        def _close_old_target(target):
+            """重试前关闭旧 Page 目标，避免销毁资源后仍持有失效引用。"""
+            if not self._is_page_like_target(target):
+                return
+            try:
+                close = getattr(target, "close", None)
+                if callable(close):
+                    close()
+            except Exception:
+                pass
+
+        def _refresh_target_for_retry():
+            """清理旧目标并为重试求值一次新目标；工厂优先，回调兜底。"""
+            nonlocal current_target, target_url, target_invalidated
+            _close_old_target(current_target)
+            rebuilt = None
+            if is_target_factory:
+                try:
+                    rebuilt = url_or_page()
+                except Exception as cb_e:
+                    self.log.warning("[PDF-SAVE]   [!] 重建目标工厂失败: %s", cb_e)
+            if rebuilt is None and after_destroy_cb:
+                try:
+                    rebuilt = after_destroy_cb()
+                except Exception as cb_e:
+                    self.log.warning("[PDF-SAVE]   [!] 重建页面回调失败: %s", cb_e)
+            if rebuilt is not None:
+                current_target = rebuilt
+                target_invalidated = False
+                if isinstance(rebuilt, str):
+                    new_url = rebuilt
+                else:
+                    try:
+                        new_url = getattr(rebuilt, "url", "") or ""
+                    except Exception:
+                        new_url = ""
+                if new_url:
+                    target_url = new_url
+            elif self._is_page_like_target(current_target):
+                current_target = target_url
+                target_invalidated = False
 
         for attempt in range(1, max_retries + 1):
             try:
+                if target_invalidated and self._is_page_like_target(current_target):
+                    rebuilt = after_destroy_cb() if after_destroy_cb else None
+                    current_target = rebuilt if rebuilt is not None else target_url
+                    target_invalidated = False
+
                 no_proxy = no_proxy_last and (attempt == max_retries)
                 if no_proxy:
                     self.log.warning("[PDF-SAVE]   ⚠️ 第%s次: 前%s次代理均失败，切换直连...", attempt, max_retries - 1)
@@ -1514,11 +1704,11 @@ class PlaywrightBaseCrawler(BaseCrawler):
                         self._destroy_thread_resources()
                     except Exception:
                         pass
+                    target_invalidated = True
+                    _refresh_target_for_retry()
                     time.sleep(random.uniform(1.0, 2.0))
-                    if after_destroy_cb:
-                        after_destroy_cb()
 
-                saved_path = self._save_pdf(url_or_page, publish_date, title, no_proxy=no_proxy)
+                saved_path = self._save_pdf(current_target, publish_date, title_text, no_proxy=no_proxy)
                 if saved_path:
                     retry_count = attempt - 1
                     if retry_count == 0:
@@ -1527,7 +1717,7 @@ class PlaywrightBaseCrawler(BaseCrawler):
                         self.log.info("[PDF-SAVE]   ✅ 生成成功 (第%s次, 已重试%s次)", attempt, retry_count)
                     record_resource_retry(
                         source_name=getattr(self, 'source_name', 'unknown'),
-                        title=title,
+                        title=title_text,
                         url=target_url,
                         attempts=attempt,
                         retry_count=retry_count,
@@ -1548,12 +1738,15 @@ class PlaywrightBaseCrawler(BaseCrawler):
                         self._destroy_thread_resources()
                     except Exception as recreate_err:
                         self.log.warning("[PDF-SAVE]   [!] 重构 Playwright 资源失败: %s", recreate_err)
+                    target_invalidated = True
+                if is_target_factory or target_invalidated:
+                    _refresh_target_for_retry()
                 time.sleep(random.uniform(1.5, 3.0))
 
         self.log.error("[PDF-SAVE]   ❌❌ 彻底失败 (共%s次均失败): %s", max_retries, last_error)
         record_resource_retry(
             source_name=getattr(self, 'source_name', 'unknown'),
-            title=title,
+            title=title_text,
             url=target_url,
             attempts=max_retries,
             retry_count=max_retries - 1,
@@ -1637,7 +1830,9 @@ class DomainRotationMixin:
         
         template = getattr(self, "list_url_template", None)
         if template and "{base}" in template:
-            self.base_list_url = template.format(base=self.base_domain, cat="{cat}", page="{page}")
+            self.base_list_url = _safe_format_url_template(
+                template, self.base_domain, "{cat}", "{page}"
+            )
         elif getattr(self, "base_list_url", None):
             import re
             pattern = getattr(self, "domain_pattern", r'([a-z0-9]{2,10}\.\d{5,7}\.[a-z]{2,4})')
@@ -1685,13 +1880,23 @@ class DomainRotationMixin:
         return False
 
     def _save_domains_to_cache(self):
-        """将当前域名列表保存到本地缓存"""
+        """将当前域名列表保存到本地缓存（临时文件 + os.replace，替换在锁内完成）"""
         cache_path = self._get_domain_cache_path()
         try:
             with self._domain_lock:
                 to_save = list(dict.fromkeys(self.domains))  # 去重保序
-            with open(cache_path, "w", encoding="utf-8") as f:
-                json.dump(to_save, f, ensure_ascii=False, indent=2)
+                tmp_path = f"{cache_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+                try:
+                    with open(tmp_path, "w", encoding="utf-8") as f:
+                        json.dump(to_save, f, ensure_ascii=False, indent=2)
+                    # L13: 原子替换必须在 _domain_lock 内完成，避免并发刷新互相截断/覆盖
+                    os.replace(tmp_path, cache_path)
+                finally:
+                    if os.path.exists(tmp_path):
+                        try:
+                            os.remove(tmp_path)
+                        except Exception:
+                            pass
             self.log.info("[+] %s 域名已缓存至: %s", self.source_name.upper(), cache_path)
         except Exception as e:
             self.log.warning("[!] %s 保存域名缓存失败: %s", self.source_name.upper(), e)
@@ -1835,7 +2040,7 @@ class DomainRotationMixin:
         def _curl_fetch():
             try:
                 from curl_cffi import requests as curl_requests
-                resp = curl_requests.get(self.main_domain, headers=headers, timeout=15, proxies=proxies, impersonate="chrome120")
+                resp = curl_requests.get(self.main_domain, headers=headers, timeout=(4.0, 15), proxies=proxies, impersonate="chrome120")
                 if resp.status_code == 200:
                     return resp.text
             except Exception as e:
@@ -1843,8 +2048,8 @@ class DomainRotationMixin:
                 if proxies and is_proxy_manager_enabled():
                     from utils.proxy_manager import get_proxy_manager
                     manager = get_proxy_manager()
-                    if manager and "http" in proxies:
-                        manager.report_failure(proxies["http"])
+                    if manager:
+                        self._report_proxy_failure(proxies, manager)
             return None
         
         def _pw_fetch():
@@ -1948,29 +2153,67 @@ class DomainRotationMixin:
 
 
 class DecryptMixin:
-    def decrypt_title(self, encrypted_title_b64: str) -> str:
-        """解密详情页或列表页的加密标题：优先支持新版倒序 Base64 UTF-8，兼容旧版正序 Base64"""
-        if not encrypted_title_b64:
-            return ""
+    @staticmethod
+    def _decode_base64_utf8(candidate):
+        """严格校验 Base64 并以 strict UTF-8 解码，失败返回 None。"""
         import base64
-        # 1. 优先尝试新版倒序 Base64 解密 (atob(reversed))
+        if not isinstance(candidate, str):
+            return None
+        compact = ''.join(candidate.split())
+        if not compact:
+            return None
         try:
-            rev_b64 = encrypted_title_b64[::-1]
-            raw_bytes = base64.b64decode(rev_b64)
-            dec = raw_bytes.decode('utf-8', errors='ignore')
-            if dec:
-                return self._clean_text_with_spans(dec)
+            return base64.b64decode(compact, validate=True).decode('utf-8')
         except Exception:
-            pass
-        # 2. 尝试旧版正序 Base64 解密
-        try:
-            raw_bytes = base64.b64decode(encrypted_title_b64)
-            dec = raw_bytes.decode('utf-8', errors='ignore')
-            if dec:
-                return self._clean_text_with_spans(dec)
-        except Exception:
-            pass
-        return encrypted_title_b64.strip()
+            return None
+
+    @staticmethod
+    def _decoded_title_score(text):
+        """给解码候选打分：中文/假名优先，其次纯可打印 ASCII；控制字符重罚。"""
+        if not text:
+            return -1000000
+        bad = sum(1 for ch in text if ord(ch) < 32 and ch not in '\r\n\t')
+        if bad:
+            return -1000000 + bad * -1000
+        cjk = sum(1 for ch in text if '\u4e00' <= ch <= '\u9fff')
+        # M7：日文假名是合法的解码结果，旧逻辑只给中文加分，纯假名会被判负分。
+        kana = sum(
+            1 for ch in text
+            if '\u3040' <= ch <= '\u30ff'
+            or '\u31f0' <= ch <= '\u31ff'
+            or '\uff66' <= ch <= '\uff9d'
+        )
+        printable = sum(1 for ch in text if ch.isprintable() or ch in '\r\n\t')
+        ratio = printable / len(text)
+        if cjk or kana:
+            return cjk * 1000 + kana * 800 + ratio * 100
+        if text.isascii():
+            return 500 + ratio * 100 + min(len(text), 200) * 0.1
+        return ratio * 100 - 1000
+
+    def decrypt_title(self, encrypted_title_b64: str) -> str:
+        """解密详情页或列表页的加密标题：严格校验 Base64，并在倒序/正序候选中择优。"""
+        if not encrypted_title_b64 or not isinstance(encrypted_title_b64, str):
+            return ""
+        raw = encrypted_title_b64.strip()
+        if not raw:
+            return ""
+
+        candidates = []
+        # 1. 新版倒序 Base64；同分时优先新版
+        for decoded, priority in ((self._decode_base64_utf8(raw[::-1]), 0),
+                                  (self._decode_base64_utf8(raw), 1)):
+            if decoded is None:
+                continue
+            cleaned = self._clean_text_with_spans(decoded)
+            if cleaned:
+                candidates.append((self._decoded_title_score(cleaned), -priority, cleaned))
+
+        if candidates:
+            # M7：候选都来自严格 Base64 + UTF-8 解码，合法候选即使得分低也应保留，
+            # 不能回退成原始 Base64 字符串。
+            return max(candidates)[2]
+        return raw
 
     def _clean_text_with_spans(self, text_html: str) -> str:
         """清除带有 display:none 的混淆 span 标签"""
@@ -2007,17 +2250,103 @@ class DecryptMixin:
         if start_pos == -1:
             assign_pos = html.find('Object.assign(', pos)
             if assign_pos != -1:
-                p = assign_pos
-                comma_count = 0
-                while p < len(html) and comma_count < 2:
-                    if html[p] == ',':
-                        comma_count += 1
-                    p += 1
-                if comma_count == 2:
-                    while p < len(html) and html[p] in ' \t\r\n':
+                # E5: 原实现靠数逗号定位第二个参数，一旦第一个参数内部含逗号
+                # （如 Object.assign({a:1,b:2}, {...})）就会定位失败，返回 None
+                # 触发空解析熔断。改为括号深度扫描：在 Object.assign 括号内
+                # （depth==1）遇到第一个顶层逗号后，定位第二个参数起始的 '{'。
+                open_paren = html.find('(', assign_pos)
+                if open_paren != -1:
+                    depth = 0
+                    in_string = False
+                    quote_char = None
+                    escape = False
+                    in_line_comment = False
+                    in_block_comment = False
+                    seen_top_comma = False
+                    p = open_paren
+                    while p < len(html):
+                        c = html[p]
+                        nxt = html[p + 1] if p + 1 < len(html) else ''
+                        # JS 注释里的括号/逗号不参与深度与顶层逗号判断，
+                        # 否则注释中的 "}" 会让扫描提前结束、定位不到第二参数。
+                        if in_line_comment:
+                            if c in ('\n', '\r'):
+                                in_line_comment = False
+                            p += 1
+                            continue
+                        if in_block_comment:
+                            if c == '*' and nxt == '/':
+                                in_block_comment = False
+                                p += 2
+                            else:
+                                p += 1
+                            continue
+                        if in_string:
+                            if escape:
+                                escape = False
+                            elif c == '\\':
+                                escape = True
+                            elif c == quote_char:
+                                in_string = False
+                            p += 1
+                            continue
+                        if c == '/' and nxt == '/':
+                            in_line_comment = True
+                            p += 2
+                            continue
+                        if c == '/' and nxt == '*':
+                            in_block_comment = True
+                            p += 2
+                            continue
+                        # 正则字面量中的 "//"、"/*"、逗号、括号同样不能干扰扫描；
+                        # 仅在表达式起始上下文（=, (, [, {, 逗号, 冒号等之后）才
+                        # 当作正则，避免把普通除号误判为正则。
+                        if c == '/':
+                            q = p - 1
+                            while q >= 0 and html[q].isspace():
+                                q -= 1
+                            prev = html[q] if q >= 0 else ''
+                            if prev in ('=', '(', '[', '{', ',', ':', ';', '!', '&', '|', '?'):
+                                rp = p + 1
+                                in_class = False
+                                r_escape = False
+                                closed = False
+                                while rp < len(html):
+                                    rc = html[rp]
+                                    if rc in ('\n', '\r'):
+                                        break
+                                    if r_escape:
+                                        r_escape = False
+                                    elif rc == '\\':
+                                        r_escape = True
+                                    elif rc == '[':
+                                        in_class = True
+                                    elif rc == ']':
+                                        in_class = False
+                                    elif rc == '/' and not in_class:
+                                        closed = True
+                                        break
+                                    rp += 1
+                                if closed:
+                                    p = rp + 1
+                                    while p < len(html) and html[p].isalpha():
+                                        p += 1
+                                    continue
+                        if c in ('"', "'", '`'):
+                            in_string = True
+                            quote_char = c
+                        elif c == '{' and seen_top_comma and depth == 1:
+                            start_pos = p
+                            break
+                        elif c in '([{':
+                            depth += 1
+                        elif c in ')]}':
+                            depth -= 1
+                            if depth <= 0:
+                                break
+                        elif c == ',' and depth == 1:
+                            seen_top_comma = True
                         p += 1
-                    if p < len(html) and html[p] == '{':
-                        start_pos = p
 
         if start_pos == -1:
             return None
@@ -2123,22 +2452,39 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
 
     def _get_full_list_url(self, page_num):
         """子类可覆盖，默认格式 base_list_url.format(class, page)"""
-        try:
-            return self.base_list_url.format(cat=self.current_class, page=page_num)
-        except (KeyError, ValueError, IndexError):
-            try:
-                return self.base_list_url.format(self.current_class, page_num)
-            except Exception:
-                url = self.base_list_url
-                if "{cat}" in url:
-                    url = url.replace("{cat}", str(self.current_class))
-                elif "{}" in url:
-                    url = url.replace("{}", str(self.current_class), 1)
-                if "{page}" in url:
-                    url = url.replace("{page}", str(page_num))
-                elif "{}" in url:
-                    url = url.replace("{}", str(page_num), 1)
-                return url
+        return _safe_format_url_template(
+            self.base_list_url, getattr(self, "base_domain", ""),
+            self.current_class, page_num, positional_order=("cat", "page")
+        )
+
+    @staticmethod
+    def _find_detail_list_ul(soup, preferred_classes=(), container_classes=()):
+        """统一筛选列表 ul：排除分页控件，并要求包含详情链接。"""
+        candidates = []
+        seen_ids = set()
+
+        def _add(ul):
+            if ul is not None and id(ul) not in seen_ids:
+                seen_ids.add(id(ul))
+                candidates.append(ul)
+
+        for class_name in preferred_classes:
+            for ul in soup.find_all('ul', class_=class_name):
+                _add(ul)
+        for class_name in container_classes:
+            for container in soup.find_all('div', class_=class_name):
+                _add(container.find('ul'))
+        for ul in soup.find_all('ul'):
+            _add(ul)
+
+        detail_link_pattern = re.compile(r'(/html/|movie\.php\?)', re.IGNORECASE)
+        for ul in candidates:
+            classes = ul.get('class') or []
+            if any('pagination' in str(cls).lower() for cls in classes):
+                continue
+            if ul.find('a', href=detail_link_pattern):
+                return ul
+        return None
 
     def fetch_list_page(self, page_num, retry_with_main=True):
         """请求列表页并解密 HTML，支持域名轮换重试和自动域名发现"""
@@ -2162,7 +2508,7 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
                     proxies = get_effective_proxy(source=self.source_name)
 
                 try:
-                    response = requests.get(url, headers=headers, timeout=15, proxies=proxies, impersonate="chrome120")
+                    response = requests.get(url, headers=headers, timeout=(4.0, 15), proxies=proxies, impersonate="chrome120")
                     if response.status_code == 200:
                         if "var __data__" in response.text or "list_items" in response.text:
                             return response.text
@@ -2181,8 +2527,8 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
                         if proxies and is_proxy_manager_enabled():
                             from utils.proxy_manager import get_proxy_manager
                             manager = get_proxy_manager()
-                            if manager and "http" in proxies:
-                                manager.report_failure(proxies["http"], source=self.source_name)
+                            if manager:
+                                self._report_proxy_failure(proxies, manager)
                         break
                 except Exception as e:
                     err_msg = str(e).lower()
@@ -2192,8 +2538,8 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
                     if proxies and is_proxy_manager_enabled():
                         from utils.proxy_manager import get_proxy_manager
                         manager = get_proxy_manager()
-                        if manager and "http" in proxies:
-                            manager.report_failure(proxies["http"], source=self.source_name)
+                        if manager:
+                            self._report_proxy_failure(proxies, manager)
                 time.sleep(random.uniform(1.5, 3.0))
 
             if domain_hit_anti_bot:
@@ -2207,13 +2553,13 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
 
             # Playwright 兜底
             self.log.info("[*] 使用 Playwright 兜底访问列表页: %s", url)
+            page = None
             try:
                 _, _, context = self._get_thread_resources()
                 page = context.new_page()
                 page.goto(url, timeout=15000, wait_until="domcontentloaded")
                 time.sleep(random.uniform(2.0, 4.0))
                 html = page.content()
-                page.close()
                 if "var __data__" in html or "list_items" in html or self._is_valid_list_page(html):
                     return html
                 decrypted = self.decrypt_html(html)
@@ -2233,6 +2579,13 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
                         if proxy_url:
                             manager.report_failure(proxy_url, source=self.source_name)
                 self._destroy_thread_resources()
+            finally:
+                # M9：异常、早停和正常返回前都关闭列表页，避免长跑累积 Page 资源。
+                if page is not None:
+                    try:
+                        page.close()
+                    except Exception:
+                        pass
 
             if redirect_content and self._update_domains_from_redirect(redirect_content):
                 self.log.info("[+] 域名列表已更新，使用新域名重试...")
@@ -2264,11 +2617,18 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
         parsed_items = []
         from urllib.parse import urljoin
         for item in items:
+            # H9: SPA 列表可能混入 null/字符串等脏元素，非 dict 直接跳过
+            if not isinstance(item, dict):
+                continue
             link = item.get("link", "")
             if not link or "open.php" in link:
                 continue
             url = urljoin(self.base_domain, link)
-            title = self.decrypt_title(item.get("title_enc", "")) or item.get("title", "")
+            # M8：decrypt_title 解码失败会返回原始密文，只有返回值不同于输入时才采用，
+            # 否则回退明文 title，避免把 Base64 当标题写库。
+            encrypted_title = str(item.get("title_enc", "") or "").strip()
+            decoded_title = self.decrypt_title(encrypted_title)
+            title = decoded_title if decoded_title and decoded_title != encrypted_title else str(item.get("title", "") or "")
             if not title:
                 continue
             date_str = item.get("date", "")
@@ -2322,9 +2682,9 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
             proxies = None
             if attempt < max_retries - 1:
                 from config import get_effective_proxy
-                proxies = get_effective_proxy()
+                proxies = get_effective_proxy(source=self.source_name)
             try:
-                response = requests.get(download_url, headers=headers, timeout=15, proxies=proxies, impersonate="chrome120")
+                response = requests.get(download_url, headers=headers, timeout=(4.0, 15), proxies=proxies, impersonate="chrome120")
                 if response.status_code == 200:
                     # decrypt_html 在页面不含超长 Base64 密文时返回 None（如明文下载页），
                     # 直接交给 re.search 会抛 TypeError 导致磁力永远提取不到，这里回退到原始响应。
@@ -2337,6 +2697,12 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
                         return magnet_match.group(0)
             except Exception as e:
                 self.log.warning("[!] 请求下载页面异常 (尝试 %s/%s): %s", attempt + 1, max_retries, e)
+                from config import is_proxy_manager_enabled
+                if proxies and is_proxy_manager_enabled():
+                    from utils.proxy_manager import get_proxy_manager
+                    manager = get_proxy_manager()
+                    if manager:
+                        self._report_proxy_failure(proxies, manager)
             time.sleep(random.uniform(1.0, 2.5))
         return ""
 
@@ -2363,17 +2729,18 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
         Returns:
             (date_str, size_val, res_format) 三元组
         """
-        date_str = raw_item['date_str']
+        date_str = str((raw_item.get('date_str') if isinstance(raw_item, dict) else None) or '')
         size_val = ""
         res_format = ""
 
-        date_match = re.search(r"【发布时间】：\s*(\d{4}-\d{2}-\d{2})", detail_html)
+        # M11：兼容详情页元数据使用全角或半角冒号。
+        date_match = re.search(r"【发布时间】[:：]\s*(\d{4}-\d{2}-\d{2})", detail_html)
         if date_match:
             date_str = date_match.group(1)
-        size_match = re.search(r"【影片大小】：\s*([^<]+)", detail_html)
+        size_match = re.search(r"【影片大小】[:：]\s*([^<]+)", detail_html)
         if size_match:
             size_val = size_match.group(1).strip()
-        format_match = re.search(r"【影片格式】：\s*([^<]+)", detail_html)
+        format_match = re.search(r"【影片格式】[:：]\s*([^<]+)", detail_html)
         if format_match:
             res_format = format_match.group(1).strip()
 
@@ -2438,10 +2805,10 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
                 proxies = None
                 if attempt < max_retries - 1:
                     from config import get_effective_proxy
-                    proxies = get_effective_proxy()
+                    proxies = get_effective_proxy(source=self.source_name)
 
                 try:
-                    response = requests.get(url, headers=headers, timeout=15, proxies=proxies, impersonate="chrome120")
+                    response = requests.get(url, headers=headers, timeout=(4.0, 15), proxies=proxies, impersonate="chrome120")
                     if response.status_code == 200:
                         if "var __data__" in response.text or "magnet:?" in response.text:
                             detail_html = response.text
@@ -2459,8 +2826,16 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
                         if response.text and ("js.php?jump" in response.text or "atob" in response.text):
                             redirect_content = response.text
                         break
-                except Exception:
-                    pass
+                except Exception as e:
+                    # E3: 与 fetch_list_page 保持一致，异常必须记录并上报失效代理，
+                    # 否则坏代理会一直留在池中被反复抽中，详情页持续失败却无任何信号。
+                    self.log.warning("[!] 请求详情页发生异常 (%s): %s", url, e)
+                    from config import is_proxy_manager_enabled
+                    if proxies and is_proxy_manager_enabled():
+                        from utils.proxy_manager import get_proxy_manager
+                        manager = get_proxy_manager()
+                        if manager:
+                            self._report_proxy_failure(proxies, manager)
                 if attempt < max_retries - 1:
                     time.sleep(random.uniform(2.0, 4.0))
 
@@ -2515,7 +2890,7 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
         # 提取磁力链接与元数据
         spa_data = self.extract_spa_data(detail_html)
         magnet_link = ""
-        date_str = raw_item.get('date_str', '')
+        date_str = str(raw_item.get('date_str', '') or '') if isinstance(raw_item, dict) else ''
         size_val = ""
         res_format = ""
 
@@ -2526,8 +2901,9 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
                 date_str = date_val
             size_val = spa_data.get("size", "")
             res_format = spa_data.get("resolution", "")
-            dec_title = self.decrypt_title(spa_data.get("title_enc", ""))
-            if dec_title:
+            enc_title = str(spa_data.get("title_enc", "") or "").strip()
+            dec_title = self.decrypt_title(enc_title)
+            if dec_title and dec_title != enc_title:
                 raw_item['title'] = dec_title
 
         if not magnet_link:
@@ -2572,15 +2948,19 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
             if not res_format and r_fmt:
                 res_format = r_fmt
 
+        item_title = str((raw_item.get('title') if isinstance(raw_item, dict) else '') or '')
         category_map = self._get_category_map()
-        category = category_map.get(raw_item['class_name'], raw_item['class_name'])
+        category_value = raw_item.get('class_name', '') if isinstance(raw_item, dict) else ''
+        category = category_map.get(category_value, category_value)
 
         data = self.clean_common_metadata(
-            title=raw_item['title'],
+            title=item_title,
             date_str=date_str,
             resource_link=magnet_link,
             category=category,
-            url=url,
+            # 域名轮换只用于本次请求/PDF 渲染；落库必须保留列表页给出的原始 URL，
+            # 否则同一资源在不同镜像域名下会被写成新 URL 重复入库。
+            url=original_url,
             pikpak_link='',
             pdf_path=''
         )
@@ -2599,7 +2979,6 @@ class DecryptSiteBaseCrawler(PlaywrightBaseCrawler, DomainRotationMixin, Decrypt
                 return True, data
 
         # 处理 PDF 文件生成（测试模式跳过，番号/日语过滤跳过）
-        item_title = raw_item.get('title', '') if isinstance(raw_item, dict) else data.get('title', '')
         if (self.skip_fanhao and has_fanhao(item_title)) or (self.skip_japanese and is_japanese(item_title)):
             self.log.info("[%s] 详情页标题命中番号/日语过滤，跳过 PDF 生成: %s", idx, item_title[:40])
         elif self.is_test:

@@ -1,4 +1,5 @@
 import requests
+import time
 from datetime import datetime, timezone
 from utils.logger import get_logger
 
@@ -6,10 +7,19 @@ logger = get_logger(__name__)
 
 class SqliteCrawlStateService:
     """基于本地 SQLite 的爬虫断点状态管理服务"""
-    def __init__(self, conn, lock):
+    def __init__(self, conn, lock, auto_commit=True):
         self.conn = conn
         self.cursor = conn.cursor()
         self.lock = lock
+        # FIX 2.3: 默认 True 保持向后兼容（单独使用时自行提交）；
+        # DBManager 复用同一连接做批量入库时传入 False，改由 DBManager 统一提交事务，
+        # 避免 save_crawl_state 提前提交半批未入库数据。
+        self.auto_commit = auto_commit
+
+    def _maybe_commit(self):
+        """由实例决定是否提交，供统一事务管理方（DBManager）关闭自动提交。"""
+        if self.auto_commit:
+            self.conn.commit()
 
     def save_crawl_state(self, source, class_name, page_num, completed=False):
         """保存爬虫断点状态（upsert），按 source + class_name 分别记录"""
@@ -22,14 +32,17 @@ class SqliteCrawlStateService:
                     completed=excluded.completed,
                     updated_at=datetime('now')
             ''', (source, class_name, page_num, 1 if completed else 0))
-            self.conn.commit()
+            self._maybe_commit()
+            return True
 
     def load_crawl_state(self, source):
         """
         加载爬虫所有板块的断点状态，返回 dict {class_name: {"page_num": int, "completed": bool}}
+        返回结果包含 '__all__' 全局完成标记，供 resume 完成判定读取；普通板块遍历方需显式跳过该键。
         如果没有记录则返回空 dict
         """
         with self.lock:
+            # H8 修复：不再过滤 '__all__'，其 completed/page_num 需要随状态一并返回。
             self.cursor.execute(
                 "SELECT class_name, page_num, completed FROM crawl_state WHERE source = ?",
                 (source,)
@@ -47,7 +60,8 @@ class SqliteCrawlStateService:
         """清除爬虫所有断点状态"""
         with self.lock:
             self.cursor.execute("DELETE FROM crawl_state WHERE source = ?", (source,))
-            self.conn.commit()
+            self._maybe_commit()
+            return True
 
     def mark_source_completed(self, source, page_num=None):
         """将指定爬虫标记为完全完成（记录本次完成的结束页，供续爬判断范围）"""
@@ -61,7 +75,8 @@ class SqliteCrawlStateService:
                     completed=1,
                     updated_at=datetime('now')
             ''', (source, page_value))
-            self.conn.commit()
+            self._maybe_commit()
+            return True
 
     def is_source_completed(self, source):
         """检查爬虫是否已全部完成"""
@@ -78,7 +93,7 @@ class SupabaseCrawlStateService:
     """基于 Supabase PostgreSQL 的爬虫断点状态管理服务"""
     def __init__(self, client, supabase_url, supabase_key):
         self.client = client
-        self.supabase_url = supabase_url.strip()
+        self.supabase_url = supabase_url.strip().rstrip('/')
         self.supabase_key = supabase_key
 
     # 建表 SQL：Supabase 已下线 /rest/v1/sql 端点，DDL 只能由用户在
@@ -96,11 +111,36 @@ class SupabaseCrawlStateService:
     );
     """
 
+    # M12 修复：Supabase 查询失败必须与“无断点记录”明确区分。网络抖动/token 失效
+    # 若被吞成 {} 或 False，调用方会误判为“无需续爬”而从头重爬，造成重复入库。
+    _QUERY_MAX_ATTEMPTS = 3
+    _QUERY_RETRY_BASE_SECONDS = 0.5
+
+    def _query_with_retry(self, operation, description):
+        """执行 Supabase 只读查询：失败有限重试，重试耗尽后抛异常而非返回空值。"""
+        last_exc = None
+        for attempt in range(1, self._QUERY_MAX_ATTEMPTS + 1):
+            try:
+                return operation()
+            except Exception as e:
+                last_exc = e
+                if attempt < self._QUERY_MAX_ATTEMPTS:
+                    logger.warning(
+                        "Supabase %s 失败（第 %s/%s 次），退避后重试: %s",
+                        description, attempt, self._QUERY_MAX_ATTEMPTS, e
+                    )
+                    time.sleep(self._QUERY_RETRY_BASE_SECONDS * attempt)
+        logger.error(
+            "Supabase %s 连续 %s 次失败，按查询失败处理（不再返回空状态）: %s",
+            description, self._QUERY_MAX_ATTEMPTS, last_exc
+        )
+        raise last_exc
+
     def _ensure_crawl_state_table(self):
         """探测 Supabase 中 crawl_state 表是否存在。
 
         Supabase 的 /rest/v1/sql 端点已失效（返回 404），无法通过 REST API
-        执行 DDL，故此方法只做轻量探测：GET /rest/v1/crawl_state?select=id&limit=1，
+        执行 DDL，故此方法只做轻量探测：GET /rest/v1/crawl_state?select=source&limit=1，
         表不存在时 PostgREST 返回 404 与 PGRST205 错误码。
 
         Returns:
@@ -108,9 +148,12 @@ class SupabaseCrawlStateService:
             False — 表不存在或探测失败，需要用户手动建表。
         """
         try:
+            # M5 修复：探测列改为建表 SQL 中真实存在的 source 列。
+            # 原实现 select=id，但 crawl_state 表并无 id 列，PostgREST 对
+            # 未知列返回 400，导致探测恒 False，「表可用则重试一次」成死代码。
             resp = requests.get(
                 f"{self.supabase_url}/rest/v1/crawl_state",
-                params={"select": "id", "limit": "1"},
+                params={"select": "source", "limit": "1"},
                 headers={
                     "apikey": self.supabase_key,
                     "Authorization": f"Bearer {self.supabase_key}"
@@ -158,10 +201,16 @@ class SupabaseCrawlStateService:
             self.client.table("crawl_state").upsert(record, on_conflict="source,class_name").execute()
             return True
         except Exception as e:
-            # 可能是表不存在，尝试探测确认。PostgREST 的真实报错通常带 public. 前缀
-            # （relation "public.crawl_state" does not exist），不能只用固定字符串匹配。
+            # M5/P2 修复：PostgREST 实际报错是 PGRST205
+            # （Could not find the table 'public.crawl_state' in the schema cache），
+            # 并非底层 PostgreSQL 的 `relation ... does not exist`。同时兼容两种格式。
             error_text = str(e)
-            if "crawl_state" in error_text and "does not exist" in error_text:
+            missing_table = (
+                ("crawl_state" in error_text and "does not exist" in error_text)
+                or "PGRST205" in error_text
+                or ("crawl_state" in error_text and "Could not find the table" in error_text)
+            )
+            if missing_table:
                 logger.info("crawl_state 表不存在，正在探测确认...")
                 table_ready = self._ensure_crawl_state_table()
                 if not table_ready:
@@ -190,8 +239,10 @@ class SupabaseCrawlStateService:
         """
         从 Supabase 加载爬虫所有板块的断点状态
         返回 dict {class_name: {"page_num": int, "completed": bool}}
+        返回结果包含 '__all__' 全局完成标记，供 resume 完成判定读取；普通板块遍历方需显式跳过该键。
+        M12 修复：查询失败不再吞成 {}，重试耗尽后抛异常，避免 Resume 从头重爬。
         """
-        try:
+        def _query():
             resp = (
                 self.client.table("crawl_state")
                 .select("class_name, page_num, completed")
@@ -201,21 +252,22 @@ class SupabaseCrawlStateService:
             result = {}
             if resp.data:
                 for row in resp.data:
+                    page_num = row.get("page_num")
                     result[row["class_name"]] = {
-                        "page_num": row["page_num"] or 1,
+                        "page_num": 1 if page_num is None else page_num,
                         "completed": bool(row["completed"])
                     }
             return result
-        except Exception as e:
-            logger.error("[-] Supabase load_crawl_state 失败: %s", e)
-            return {}
+        return self._query_with_retry(_query, "load_crawl_state")
 
     def clear_crawl_state(self, source):
         """清除 Supabase 中的爬虫断点状态"""
         try:
             self.client.table("crawl_state").delete().eq("source", source).execute()
+            return True
         except Exception as e:
             logger.error("[-] Supabase clear_crawl_state 失败: %s", e)
+            return False
 
     def mark_source_completed(self, source, page_num=None):
         """将指定爬虫标记为完全完成（记录本次完成的结束页，供续爬判断范围）"""
@@ -228,12 +280,14 @@ class SupabaseCrawlStateService:
                 "updated_at": datetime.now(timezone.utc).isoformat()
             }
             self.client.table("crawl_state").upsert(record, on_conflict="source,class_name").execute()
+            return True
         except Exception as e:
             logger.error("[-] Supabase mark_source_completed 失败: %s", e)
+            return False
 
     def is_source_completed(self, source):
-        """检查爬虫是否已全部完成"""
-        try:
+        """检查爬虫是否已全部完成（M12：查询失败抛异常，不再吞成 False）"""
+        def _query():
             resp = (
                 self.client.table("crawl_state")
                 .select("completed")
@@ -244,6 +298,4 @@ class SupabaseCrawlStateService:
                 .execute()
             )
             return len(resp.data) > 0
-        except Exception as e:
-            logger.error("[-] Supabase is_source_completed 失败: %s", e)
-            return False
+        return self._query_with_retry(_query, "is_source_completed")

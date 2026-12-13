@@ -15,7 +15,8 @@ try:
 except ImportError:
     logger.warning("[!] 警告: 无法导入 pikpak_extractor，PikPak 链接解析功能将不可用")
     def get_pikpak_link(url, timeout=30, poll_interval=2, quiet=False):
-        return url
+        # 解析模块不可用时返回空，避免把中转链接当真实网盘链接写入
+        return None
 
 class U3c3Crawler(BaseCrawler):
     default_end_page = 20
@@ -26,6 +27,8 @@ class U3c3Crawler(BaseCrawler):
         self.base_url = "https://u3c3.com/?p={}"
         self.max_consecutive_existing = None
         self.max_consecutive_duplicate_pages = 3
+        # M16：开启磁力链接去重，避免同磁力换新 URL 后重复抓取与入库。
+        self.check_resource_link = True
 
     # 不使用 Playwright，覆写为空方法避免基类 ThreadPoolExecutor 清理路径产生 Playwright 相关开销
     def release_thread_resources(self):
@@ -57,31 +60,30 @@ class U3c3Crawler(BaseCrawler):
             "User-Agent": random.choice(USER_AGENTS)
         }
         
-        from config import get_effective_proxy
-        
+        from config import get_effective_proxy, get_crawler_proxy
+
+        # E12: 配置了固定代理时，末次重试也必须继续使用它，不能无条件直连绕过用户强制代理
+        fixed_proxy = get_crawler_proxy()
         max_retries = getattr(self, 'max_retries', 3)
         for attempt in range(max_retries):
-            # 获取代理配置，最后一次尝试使用直连
+            # 末次是否直连兜底：仅在无固定代理时生效
             proxies = None
-            if attempt < max_retries - 1:
+            if attempt < max_retries - 1 or fixed_proxy:
                 proxies = get_effective_proxy(source=self.source_name)
             
             try:
-                response = requests.get(url, headers=headers, timeout=20, proxies=proxies, impersonate="chrome120")
+                response = requests.get(url, headers=headers, timeout=(4.0, 20), proxies=proxies, impersonate="chrome120")
                 if response.status_code == 200:
                     response.encoding = 'utf-8'
                     return response.text
                 self.log.info("[*] 页面 %s 抓取失败 (HTTP %s)，尝试重试 (%s/%s)...", page_num, response.status_code, attempt + 1, max_retries)
                 if response.status_code in (403, 407, 502, 503, 504) and proxies and is_proxy_manager_enabled():
-                    manager = get_proxy_manager()
-                    if manager and "http" in proxies:
-                        manager.report_failure(proxies["http"], source=self.source_name)
+                    # M29: 统一走基类上报，遍历 http/https 全部代理值
+                    self._report_proxy_failure(proxies, get_proxy_manager(), source=self.source_name)
             except Exception as e:
                 self.log.info("[*] 页面 %s 抓取异常 (%s)，尝试重试 (%s/%s)...", page_num, e, attempt + 1, max_retries)
                 if proxies and is_proxy_manager_enabled():
-                    manager = get_proxy_manager()
-                    if manager and "http" in proxies:
-                        manager.report_failure(proxies["http"], source=self.source_name)
+                    self._report_proxy_failure(proxies, get_proxy_manager(), source=self.source_name)
             if attempt < max_retries - 1:
                 time.sleep(random.uniform(2.0, 4.0))
             
@@ -126,7 +128,7 @@ class U3c3Crawler(BaseCrawler):
             if "/view?id=" not in href:
                 continue
                 
-            url = urljoin("https://u3c3.com", href)
+            url = urljoin(self.base_url.split('?', 1)[0], href)
             title = name_a.get('title', '').strip()
             if not title:
                 title = name_a.text.strip()
@@ -196,11 +198,22 @@ class U3c3Crawler(BaseCrawler):
             if not real_pikpak:
                 real_pikpak = None
                 
+        # M16：详情页按磁力链接做二次去重；命中时仍返回数据用于统计，但标记已存在。
+        magnet_link = raw_item.get('magnet_link', '')
+        if self.check_resource_link and magnet_link:
+            try:
+                existing_links = self.db_manager.filter_existing_resource_links([magnet_link])
+                if magnet_link in existing_links:
+                    self.log.info("[%s] 磁力链接已存在，标记为已处理: %s...", idx, magnet_link[:60])
+                    is_existing = True
+            except Exception as e:
+                self.log.warning("[%s] 磁力链接去重检查失败: %s", idx, e)
+
         # 2. 调用公共清洗逻辑
         data = self.clean_common_metadata(
             title=raw_item['title'],
             date_str=raw_item['date_str'],
-            resource_link=raw_item['magnet_link'],
+            resource_link=magnet_link,
             category=raw_item['category'],
             url=url,
             pikpak_link=real_pikpak,

@@ -72,16 +72,16 @@ class BaseDBManager(ABC):
     # ========== 爬虫断点续爬状态管理 ==========
 
     def save_crawl_state(self, source, class_name, page_num, completed=False):
-        self.state_service.save_crawl_state(source, class_name, page_num, completed)
+        return self.state_service.save_crawl_state(source, class_name, page_num, completed)
 
     def load_crawl_state(self, source):
         return self.state_service.load_crawl_state(source)
 
     def clear_crawl_state(self, source):
-        self.state_service.clear_crawl_state(source)
+        return self.state_service.clear_crawl_state(source)
 
     def mark_source_completed(self, source, page_num=None):
-        self.state_service.mark_source_completed(source, page_num=page_num)
+        return self.state_service.mark_source_completed(source, page_num=page_num)
 
     def is_source_completed(self, source):
         return self.state_service.is_source_completed(source)
@@ -91,7 +91,9 @@ class DBManager(BaseDBManager):
     """本地 SQLite 数据库管理器（本地开发使用）"""
     def __init__(self, db_path):
         self.db_path = db_path
-        self.lock = threading.Lock()
+        # FIX 2.3: 用可重入锁统一写入 / 提交 / 回滚 / 状态保存的临界区，
+        # 这样包裹状态方法时可重复加锁而不死锁。
+        self.lock = threading.RLock()
         
         # 本地 SQLite 底层连接
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
@@ -99,7 +101,11 @@ class DBManager(BaseDBManager):
         
         # 初始化持久化与爬虫状态底层服务（复用 SQLite 连接和 Lock）
         self.persistence = SqlitePersistenceService(db_path, conn=self.conn, lock=self.lock)
-        self.state_service = SqliteCrawlStateService(conn=self.conn, lock=self.lock)
+        # FIX 2.3: 状态写入关闭自动提交，改由 DBManager 统一提交，
+        # 避免批量入库中途 save_crawl_state 提前提交半批数据。
+        self.state_service = SqliteCrawlStateService(conn=self.conn, lock=self.lock, auto_commit=False)
+        self._pending_write = False  # 是否存在未提交的持久化写入（由本管理器统一提交）
+
         # DynamoDB 去重标记必须等 SQLite 事务提交成功后再写：
         # 先标记后提交时，一旦 commit 失败/进程中断，URL 会被永久判为「已抓取」，
         # 本地却没有对应记录，造成不可恢复的漏抓。
@@ -127,13 +133,15 @@ class DBManager(BaseDBManager):
         1. 本地持久化写入（事务未提交）
         2. 去重标记进入待提交队列，commit 成功后才写入 AWS DynamoDB
         """
-        inserted = self.persistence.insert_resource(data)
-        if inserted:
-            if self.aws_helper:
-                with self._pending_dedup_lock:
-                    self._pending_dedup.append(("single", data))
-            return True
-        return False
+        with self.lock:
+            inserted = self.persistence.insert_resource(data)
+            if inserted:
+                self._pending_write = True
+                if self.aws_helper:
+                    with self._pending_dedup_lock:
+                        self._pending_dedup.append(("single", data))
+                return True
+            return False
 
     def insert_resources_batch(self, data_list):
         """
@@ -144,21 +152,32 @@ class DBManager(BaseDBManager):
         """
         if not data_list:
             return 0, 0
-        inserted_count, skipped_count = self.persistence.insert_resources_batch(data_list)
-        if inserted_count > 0 and self.aws_helper:
-            with self._pending_dedup_lock:
-                self._pending_dedup.append(("batch", list(data_list)))
+        with self.lock:
+            inserted_count, skipped_count, new_rows = self.persistence.insert_resources_batch(data_list)
+            if inserted_count > 0:
+                self._pending_write = True
+            if inserted_count > 0 and self.aws_helper:
+                # M3 修复：只用实际新增的行写去重标记。精确子集由本次调用的返回值
+                # 直接提供（局部变量，不共享），彻底消除并发写库时的线程串扰。
+                # new_rows is None 或异常为空时回退全量 data_list（旧版 SQLite 回退场景）。
+                dedup_payload = list(data_list) if new_rows is None or (not new_rows and inserted_count > 0) else list(new_rows)
+                with self._pending_dedup_lock:
+                    self._pending_dedup.append(("batch", dedup_payload))
         return inserted_count, skipped_count
 
-    def _flush_pending_dedup(self):
-        """在 SQLite 事务确认提交后写入 DynamoDB 去重标记（尽力而为，不影响主流程）。"""
-        if not getattr(self, 'aws_helper', None):
-            with self._pending_dedup_lock:
-                self._pending_dedup.clear()
-            return
+    def _take_pending_dedup_snapshot(self):
+        """取出当前待提交去重标记快照，后续写入进入新的待提交批次。"""
         with self._pending_dedup_lock:
             pending = self._pending_dedup
             self._pending_dedup = []
+        return pending
+
+    def _flush_pending_dedup(self, pending=None):
+        """写入指定事务快照的去重标记；不传快照时取当前快照（尽力而为，不影响主流程）。"""
+        if pending is None:
+            pending = self._take_pending_dedup_snapshot()
+        if not getattr(self, 'aws_helper', None):
+            return
         for kind, payload in pending:
             try:
                 if kind == "single":
@@ -172,13 +191,50 @@ class DBManager(BaseDBManager):
 
     def commit(self):
         """先提交本地事务，成功后再写去重标记，避免回滚后误判 URL 已抓取。"""
-        self.persistence.commit()
-        self._flush_pending_dedup()
+        with self.lock:
+            self.persistence.commit()
+            # H10 修复：在同一临界区内取出本次已提交事务的标记快照并 flush，
+            # 避免 commit 后、flush 前其它线程写入的新数据被提前标记。
+            pending = self._take_pending_dedup_snapshot()
+            self._pending_write = False
+            self._flush_pending_dedup(pending)
 
     def rollback(self):
-        with self._pending_dedup_lock:
-            self._pending_dedup.clear()
-        self.persistence.rollback()
+        # M2 修复：先回滚本地事务，成功后再清空待提交去重标记。
+        # 原实现先 clear 再 rollback，若 rollback 失败则已入库数据的去重标记
+        # 被误清空，导致下次运行重复抓取。
+        with self.lock:
+            self.persistence.rollback()
+            # H10 修复：回滚与清空标记保持同一临界区，防止回滚后新写入的标记被误清。
+            with self._pending_dedup_lock:
+                self._pending_dedup = []
+            self._pending_write = False
+
+    # FIX 2.3: 覆写状态写入入口，在共享 sqlite 连接上做统一事务管理：
+    # 已有未提交的持久化写入时不提交状态，避免 save_crawl_state 提前提交半批数据；
+    # 没有待提交写入时立即提交，保证纯状态更新仍能落库（兼容旧调用方语义）。
+    def save_crawl_state(self, source, class_name, page_num, completed=False):
+        with self.lock:
+            result = self.state_service.save_crawl_state(source, class_name, page_num, completed)
+            self._commit_state_if_idle()
+            return result
+
+    def clear_crawl_state(self, source):
+        with self.lock:
+            result = self.state_service.clear_crawl_state(source)
+            self._commit_state_if_idle()
+            return result
+
+    def mark_source_completed(self, source, page_num=None):
+        with self.lock:
+            result = self.state_service.mark_source_completed(source, page_num=page_num)
+            self._commit_state_if_idle()
+            return result
+
+    def _commit_state_if_idle(self):
+        """仅在无待提交持久化写入时提交状态，避免提前提交半批入库数据。"""
+        if not self._pending_write:
+            self.conn.commit()
 
     def close(self):
         try:
@@ -246,7 +302,7 @@ class SupabaseDBManager(BaseDBManager):
         """
         if not data_list:
             return 0, 0
-        inserted_count, skipped_count = self.persistence.insert_resources_batch(data_list)
+        inserted_count, skipped_count, _ = self.persistence.insert_resources_batch(data_list)
         if inserted_count > 0 and self.aws_helper:
             self.aws_helper.insert_resources_batch(data_list)
         return inserted_count, skipped_count

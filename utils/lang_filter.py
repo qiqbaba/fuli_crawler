@@ -9,6 +9,7 @@
 """
 
 import re
+import threading
 
 # 假名占有效字符比例阈值
 JAPANESE_CHAR_RATIO_THRESHOLD = 0.2
@@ -21,15 +22,22 @@ try:
 except ImportError:
     _LINGUA_AVAILABLE = False
 
+# L8 修复：模块级双检锁。lingua 模型构建开销大且占内存，多线程首次调用
+# _get_detector() 时若都看到 _detector is None，会重复加载模型造成资源浪费与竞态。
+_DETECTOR_INIT_LOCK = threading.Lock()
+
 
 def _get_detector():
     """惰性初始化 LanguageDetector，仅在首次调用时加载模型"""
     global _detector
     if _detector is None and _LINGUA_AVAILABLE:
-        # 只加载日语和中文模型，最小化资源占用
-        _detector = LanguageDetectorBuilder.from_languages(
-            Language.JAPANESE, Language.CHINESE
-        ).with_minimum_relative_distance(0.5).build()
+        with _DETECTOR_INIT_LOCK:
+            # 双检：等待锁期间可能已有其它线程完成模型构建
+            if _detector is None:
+                # 只加载日语和中文模型，最小化资源占用
+                _detector = LanguageDetectorBuilder.from_languages(
+                    Language.JAPANESE, Language.CHINESE
+                ).with_minimum_relative_distance(0.5).build()
     return _detector
 
 
@@ -80,6 +88,8 @@ def is_japanese(text):
         lang = detector.detect_language_of(text)
         return lang == Language.JAPANESE
     except Exception:
+        # FIX 2.3: 与批量路径统一——异常时保守返回 False（不判为日语），
+        # 避免 lingua 临时故障导致条目被 skip_japanese 误过滤/误删。
         return False
 
 
@@ -127,20 +137,21 @@ def batch_is_japanese(titles):
             return results
 
         # 批量检测：detect_languages_of 返回 List[List[Language]]（每个文本
-        # 一个按置信度排序的语言列表），必须用成员判断而不是直接与单个
-        # Language 比较，否则批量路径会把所有候选都判成非日语。
+        # 一个按置信度排序的语言列表）。必须与单条路径的 top1 判定保持一致，
+        # 不能用成员判断取 top2，否则同一标题在批量路径会被误判为日语。
         if hasattr(detector, 'detect_languages_of'):
             detected = detector.detect_languages_of(list(candidates.values()))
             for (i, _), langs in zip(candidates.items(), detected):
-                results[i] = (Language.JAPANESE in langs)
+                results[i] = bool(langs) and langs[0] == Language.JAPANESE
         else:
             # 回退：逐个检测
             for i, text in candidates.items():
                 lang = detector.detect_language_of(text)
                 results[i] = (lang == Language.JAPANESE)
     except Exception:
-        # 检测失败时，保守地视为日语
-        for i in candidates:
-            results[i] = True
+        # FIX 2.3: 与单条 is_japanese 统一——异常时保守返回 False（不判为日语）。
+        # results 已初始化为全 False，无需将候选置 True；避免 lingua 故障时
+        # 整批标题被 skip_japanese 误过滤。
+        pass
 
     return results

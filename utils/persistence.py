@@ -79,9 +79,34 @@ class SqlitePersistenceService:
                     pass
                 
         try:
-            cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_resource_url ON resources(url)")
-        except sqlite3.IntegrityError:
-            logger.warning("resources.url 存在重复值，已跳过唯一索引创建（不影响本次运行）")
+            # FIX 2.3: 旧版完整唯一索引需要替换为部分索引，否则 IF NOT EXISTS
+            # 会因为同名索引已存在而跳过，NULL/空 url 仍可反复插入。
+            cursor.execute("DROP INDEX IF EXISTS idx_resource_url")
+            # 显式清理历史重复 url（保留最早一条），否则 CREATE UNIQUE INDEX
+            # 会因重复值失败，旧实现只 warning 会让去重长期失效。
+            cursor.execute('''
+                DELETE FROM resources
+                WHERE url IS NOT NULL AND url != '' AND id NOT IN (
+                    SELECT MIN(id) FROM resources
+                    WHERE url IS NOT NULL AND url != '' GROUP BY url
+                )
+            ''')
+            removed = cursor.rowcount
+            if removed > 0:
+                logger.warning("清理 resources 表中重复的 url 记录 %s 条（保留每组最早一条）", removed)
+            # 部分唯一索引：NULL / 空串不参与唯一约束，避免空 url 反复插入。
+            cursor.execute('''
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_resource_url
+                ON resources(url) WHERE url IS NOT NULL AND url != ''
+            ''')
+            # 空 url 的资源退化为按 resource_link 去重，避免无 url 数据反复入库。
+            cursor.execute('''
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_resource_link_when_no_url
+                ON resources(resource_link)
+                WHERE (url IS NULL OR url = '') AND resource_link != ''
+            ''')
+        except sqlite3.Error as e:
+            logger.error("resources 去重唯一索引创建失败，本地去重可能失效: %s", e)
         
         # 爬虫断点续爬状态表
         cursor.execute('''
@@ -132,10 +157,12 @@ class SqlitePersistenceService:
         """
         批量向 SQLite 数据库写入数据字典列表
         返回：
-            (inserted_count, skipped_count)
+            (inserted_count, skipped_count, inserted_rows)
+        其中 inserted_rows 为本次真实新增的数据行子集；
+        旧版 SQLite 回退路径无精确信息时为 None，调用方应回退全量。
         """
         if not data_list:
-            return 0, 0
+            return 0, 0, None
         
         params = [
             (
@@ -154,19 +181,59 @@ class SqlitePersistenceService:
             for d in data_list
         ]
         
+        # FIX 2.3: 仅当明确不支持 RETURNING 时才回退 executemany。
+        # 用 SQLite 版本判定；旧版(<3.35)直接走回退路径，根本不进入 RETURNING 分支。
+        # RETURNING 路径中出现的 OperationalError（如 database locked）一律向上抛出，
+        # 由调用方 rollback，绝不在同一 cursor 上重放已部分执行的批量插入。
+        use_returning = sqlite3.sqlite_version_info >= (3, 35, 0)
         with self.lock:
-            self.cursor.executemany('''
-                INSERT OR IGNORE INTO resources (
-                    title, publish_time, category, resource_link, pikpak_link, 
-                    size, resource_format, link_type, url, pdf_path, source
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ''', params)
+            if not use_returning:
+                self.cursor.executemany('''
+                    INSERT OR IGNORE INTO resources (
+                        title, publish_time, category, resource_link, pikpak_link,
+                        size, resource_format, link_type, url, pdf_path, source
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', params)
+                inserted = max(self.cursor.rowcount, 0)
+                # 回退路径无精确信息，返回 None 让调用方回退全量 data_list 写去重标记
+                return inserted, len(data_list) - inserted, None
 
-            # executemany 的 rowcount 即实际插入行数，无需对整表做两次全量 COUNT(*)；
-            # 大库（数十万行）下每次翻页都全表统计会显著拖慢爬取速度。
-            inserted = max(self.cursor.rowcount, 0)
+            inserted_flags = []
+            try:
+                # SQLite 3.35+ 支持 RETURNING；逐条插入以获取被 IGNORE 之外的真实新增行。
+                # 批量通常几十~几百条，逐条执行的开销可接受，换来精确去重标记。
+                for p in params:
+                    cur = self.cursor.execute('''
+                        INSERT OR IGNORE INTO resources (
+                            title, publish_time, category, resource_link, pikpak_link,
+                            size, resource_format, link_type, url, pdf_path, source
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        RETURNING url
+                    ''', p)
+                    inserted_flags.append(cur.fetchone() is not None)
+            except sqlite3.OperationalError as e:
+                # 只有「RETURNING 语法确实不被支持」且尚未插入任何行时才允许回退；
+                # 其余异常（database locked / disk I/O 等）必须抛出，交由调用方 rollback，
+                # 否则会留下部分插入未回滚的脏数据。
+                msg = str(e).lower()
+                returning_unsupported = (
+                    'returning' in msg and 'syntax' in msg and not inserted_flags
+                )
+                if not returning_unsupported:
+                    raise
+                self.cursor.executemany('''
+                    INSERT OR IGNORE INTO resources (
+                        title, publish_time, category, resource_link, pikpak_link,
+                        size, resource_format, link_type, url, pdf_path, source
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', params)
+                inserted = max(self.cursor.rowcount, 0)
+                return inserted, len(data_list) - inserted, None
+
+            inserted = sum(inserted_flags)
             skipped = len(data_list) - inserted
-            return inserted, skipped
+            new_rows = [d for d, ok in zip(data_list, inserted_flags) if ok]
+            return inserted, skipped, new_rows
 
     def commit(self):
         """手动提交"""
@@ -201,7 +268,8 @@ class SupabasePersistenceService:
         返回：
             True: 写入成功（新记录）
             False: 已存在（被 ignore）
-            None: 写入失败（网络/API 错误）
+        异常：
+            网络/API 错误时向上抛出，由调用方决定是否中断流程。
         """
         record = {
             "title":           data.get("title") or '',
@@ -233,10 +301,11 @@ class SupabasePersistenceService:
         """
         批量向 Supabase 表写入数据字典列表（upsert，url 为唯一键）
         返回：
-            (inserted_count, skipped_count)
+            (inserted_count, skipped_count, None)
+        Supabase 无精确新增子集信息，第三项固定为 None。
         """
         if not data_list:
-            return 0, 0
+            return 0, 0, None
         records = [
             {
                 "title":           d.get("title") or '',
@@ -261,7 +330,7 @@ class SupabasePersistenceService:
             )
             inserted = len(resp.data) if resp.data else 0
             skipped = len(data_list) - inserted
-            return inserted, skipped
+            return inserted, skipped, None
         except Exception as e:
             logger.error("[-] Supabase insert_resources_batch 失败: %s", e)
             raise

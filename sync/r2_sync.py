@@ -102,6 +102,7 @@ def _list_single_prefix(client, prefix, max_keys=None):
                 "key": key,
                 "size": obj.get("Size", 0),
                 "last_modified": obj.get("LastModified", ""),
+                "etag": obj.get("ETag", ""),  # M15：同 size 换内容校验用
             })
             if max_keys and len(pdfs) >= max_keys:
                 return pdfs[:max_keys]
@@ -131,6 +132,7 @@ def list_all_pdfs(client, prefix="pdf/", max_keys=None):
     """列出 R2 中的所有 PDF 文件（支持按年份/子目录并行并发检索）"""
     root_pdfs = []
     common_prefixes = []
+    listing_incomplete = False  # M16：列举异常时禁止走部分前缀的并行分支
     try:
         paginator = client.get_paginator("list_objects_v2")
         for page in paginator.paginate(Bucket=R2_BUCKET_NAME, Prefix=prefix, Delimiter="/"):
@@ -142,11 +144,18 @@ def list_all_pdfs(client, prefix="pdf/", max_keys=None):
                         "key": key,
                         "size": obj.get("Size", 0),
                         "last_modified": obj.get("LastModified", ""),
+                        # M15：保留 ETag 供「同 size 换内容」校验；R2 单部件上传
+                        # 的 ETag 即内容 MD5，可用于判定云端对象是否被更新。
+                        "etag": obj.get("ETag", ""),
                     })
-    except Exception:
-        common_prefixes = []
+    except Exception as e:
+        # M16 修复：异常页之后的前缀可能根本没进入 common_prefixes，部分列举
+        # 结果不能代表完整目录树。标记 listing_incomplete 后回退到无 Delimiter
+        # 的全量递归列举（完整但较慢），避免漏对象；保留异常日志供排查。
+        listing_incomplete = True
+        print(f"  [!] 根目录列举异常（仅获取 {len(root_pdfs)} 个结果，回退全量递归列举）: {e}")
 
-    if len(common_prefixes) > 1 and not max_keys:
+    if len(common_prefixes) > 1 and not listing_incomplete and not max_keys:
         print(f"  [*] 检测到 {len(common_prefixes)} 个目录前缀，开启多线程并行检索清单...")
         all_pdfs = list(root_pdfs)
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, len(common_prefixes))) as executor:
@@ -162,7 +171,12 @@ def list_all_pdfs(client, prefix="pdf/", max_keys=None):
                         all_pdfs.extend(res)
                     print(f"  [进度] 前缀 '{sub_p}' 检索完成，找到 {len(res) if res else 0} 个 PDF")
                 except Exception as e:
+                    # 任一子前缀失败都意味着 all_pdfs 不是完整清单。原实现仅打印
+                    # 日志后继续，下载流程会把部分清单当全量，删除流程更可能漏判本地副本。
+                    listing_incomplete = True
                     print(f"  [-] 前缀 '{sub_p}' 检索失败: {e}")
+        if listing_incomplete:
+            raise RuntimeError("R2 子前缀列举失败，清单不完整；已终止，未执行下载/删除。")
         return all_pdfs
     else:
         res = _list_single_prefix(client, prefix=prefix, max_keys=max_keys)
@@ -243,7 +257,15 @@ def _download_one(pdf, output_dir, resume):
         # M7 修复：断点续传跳过条件除大小相等外，还必须通过 PDF magic
         # 头校验（复用 _looks_like_pdf）。大小相等只能排除截断，无法排除
         # 损坏/非 PDF 的同名文件；校验失败则走正常重新下载覆盖流程。
-        if local_size is not None and local_size == pdf["size"] and _looks_like_pdf(local_path):
+        # M15 修复：若本地有 ETag 伴随文件且云端 ETag 已知，还必须一致，
+        # 否则「同 size 换内容」的云端对象会被永久当作完整副本跳过。
+        remote_etag = pdf.get("etag", "")
+        local_etag = _read_local_etag(local_path)
+        # 云端 ETag 已知但本地无伴随文件时保守视为未验证：同 size 的历史副本
+        # 可能是换内容后的旧版本，必须重新下载并刷新伴随文件，不能直接跳过。
+        etag_ok = (not remote_etag) or (bool(local_etag) and remote_etag == local_etag)
+        if (local_size is not None and local_size == pdf["size"]
+                and _looks_like_pdf(local_path) and etag_ok):
             with _counter_lock:
                 _counter["skipped"] += 1
                 _counter["done"] += 1
@@ -261,6 +283,20 @@ def _download_one(pdf, output_dir, resume):
     client = _get_thread_client()
     try:
         client.download_file(R2_BUCKET_NAME, key, local_path)
+        # H2 修复：下载成功侧统一做 PDF 内容校验，与续传跳过（:246）和删除
+        # 判定（:573）口径一致。云端若为错误页/HTML 存成 .pdf key，旧实现会
+        # 计入 success 但续传每轮重下、删除时又被判无有效副本，闭环失效。
+        if not _looks_like_pdf(local_path):
+            try:
+                os.remove(local_path)
+            except OSError:
+                pass
+            with _counter_lock:
+                _counter["failed"] += 1
+                _counter["done"] += 1
+            return "fail", f"{relative_path} (云端对象非有效 PDF，已丢弃)", 0
+        # M15：记录云端 ETag，供后续续传判定「同 size 换内容」
+        _write_local_etag(local_path, pdf.get("etag", ""))
         # 以实际落盘字节数统计吞吐，避免云端元数据与实际写入不一致
         try:
             written = os.path.getsize(local_path)
@@ -395,6 +431,7 @@ def list_all_objects(client, prefix=""):
     """列出 R2 桶中所有对象"""
     root_objects = []
     common_prefixes = []
+    listing_incomplete = False  # M16：列举异常时禁止走部分前缀的并行分支
     try:
         paginator = client.get_paginator("list_objects_v2")
         for page in paginator.paginate(Bucket=R2_BUCKET_NAME, Prefix=prefix, Delimiter="/"):
@@ -404,11 +441,15 @@ def list_all_objects(client, prefix=""):
                     "key": obj["Key"],
                     "size": obj.get("Size", 0),
                     "last_modified": obj.get("LastModified", ""),
+                    "etag": obj.get("ETag", ""),  # M15：同 size 换内容校验用
                 })
-    except Exception:
-        common_prefixes = []
+    except Exception as e:
+        # M16 修复：异常页之后的前缀可能未进入 common_prefixes，部分列举会漏对象。
+        # 标记 listing_incomplete 后回退到无 Delimiter 的全量列举（完整但较慢）。
+        listing_incomplete = True
+        print(f"  [!] 根目录对象列举异常（仅获取 {len(root_objects)} 个结果，回退全量列举）: {e}")
 
-    if len(common_prefixes) > 1:
+    if len(common_prefixes) > 1 and not listing_incomplete:
         all_objects = list(root_objects)
         def _fetch_objs(p):
             objs = []
@@ -422,6 +463,7 @@ def list_all_objects(client, prefix=""):
                         "key": obj["Key"],
                         "size": obj.get("Size", 0),
                         "last_modified": obj.get("LastModified", ""),
+                        "etag": obj.get("ETag", ""),  # M15：同 size 换内容校验用
                     })
             return objs
 
@@ -431,7 +473,11 @@ def list_all_objects(client, prefix=""):
                 try:
                     all_objects.extend(future.result())
                 except Exception as e:
+                    # 同上：不完整的对象清单绝不能进入批量删除流程。
+                    listing_incomplete = True
                     print(f"  [-] 目录列举失败: {e}")
+        if listing_incomplete:
+            raise RuntimeError("R2 目录对象列举失败，清单不完整；已终止，未执行下载/删除。")
         return all_objects
     else:
         objects = []
@@ -444,6 +490,7 @@ def list_all_objects(client, prefix=""):
                     "key": obj["Key"],
                     "size": obj.get("Size", 0),
                     "last_modified": obj.get("LastModified", ""),
+                    "etag": obj.get("ETag", ""),  # M15：同 size 换内容校验用
                 })
         return objects
 
@@ -540,6 +587,49 @@ def _looks_like_pdf(path: str) -> bool:
         return False
 
 
+def _etag_sidecar(local_path: str) -> str:
+    """本地 PDF 的云端 ETag 伴随文件路径（隐藏子目录，不混入 PDF 文件目录）"""
+    return os.path.join(
+        os.path.dirname(local_path), ".r2etag",
+        os.path.basename(local_path) + ".json",
+    )
+
+
+def _read_local_etag(local_path: str) -> str:
+    """读取下载时记录的云端 ETag；历史文件无伴随文件返回空串"""
+    try:
+        with open(_etag_sidecar(local_path), "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _write_local_etag(local_path: str, etag: str) -> None:
+    """下载成功后原子写入 ETag 伴随文件"""
+    if not etag:
+        return
+    sidecar = _etag_sidecar(local_path)
+    # 伴随文件改存到隐藏子目录，写入前必须确保该目录存在。
+    try:
+        os.makedirs(os.path.dirname(sidecar), exist_ok=True)
+    except OSError as e:
+        print(f"  [!] 创建 ETag 伴随目录失败: {e}")
+        return
+    tmp = f"{sidecar}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(etag)
+        os.replace(tmp, sidecar)
+    except OSError:
+        pass
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
 def classify_delete_candidates(delete_candidates, output_dir, extra_search_dirs=None):
     """按本地是否存在有效副本，把待删除对象拆分为 (local_have, local_missing)。
 
@@ -567,10 +657,18 @@ def classify_delete_candidates(delete_candidates, output_dir, extra_search_dirs=
             # 有效副本；下载中断留下的残缺文件或同名非 PDF 文件不能作为
             # 从 R2 删除唯一完整副本的依据。云端对象缺少 Size 时同样保守
             # 归入 local_missing。
+            # M15：若双方 ETag 均已知则必须一致，避免本地旧副本（同 size
+            # 换内容）导致云端新对象被误判为「已有副本」而删除。
+            remote_etag = obj.get("etag", "")
+            local_etag = _read_local_etag(local_path)
+            # 无 ETag 伴随文件的本地副本无法证明与云端同版本；即使 size 相同
+            # 也保守归 local_missing，绝不据此删除云端唯一新内容。
+            etag_ok = (not remote_etag) or (bool(local_etag) and remote_etag == local_etag)
             if (
                 expected_size is not None
                 and local_size == expected_size
                 and _looks_like_pdf(local_path)
+                and etag_ok
             ):
                 found_local = True
                 break
@@ -586,8 +684,8 @@ def run_delete_flow(client, output_dir, delete_candidates, del_prefix, args,
                     show_details=True, extra_search_dirs=None, missing_decision=None):
     """执行删除流程。
 
-    missing_decision: Web 端传入的交互决策 (True=删除本地无副本文件 / False=跳过)。
-    非 None 时完全跳过终端 input()，CLI 调用不传该参数时保持原交互式行为。
+    missing_decision: 预留的显式决策参数 (True=删除本地无副本文件 / False=跳过)。
+    当前调用方均未传入；非 None 时按该决策执行，完全跳过终端 input()。
     """
     flow_start_time = time.time()
     total_size = sum(obj["size"] for obj in delete_candidates)
@@ -597,13 +695,22 @@ def run_delete_flow(client, output_dir, delete_candidates, del_prefix, args,
     print(f"总大小: {format_size(total_size)}")
     print(f"{'=' * 50}")
 
+    # M17 修复：提前做本地副本分类，使 dry-run 预览口径与实际执行一致。
+    # 原实现 dry-run 直接返回「将删除全部 N 个」，但实际执行只自动删 local_have，
+    # local_missing 默认跳过，用户据预览数决策会产生系统性偏差。
+    local_have, local_missing = classify_delete_candidates(delete_candidates, output_dir, extra_search_dirs)
+
     if args.dry_run:
-        print(f"\n[*] 模拟运行：将删除前缀 '{del_prefix}' 下的文件")
-        deleted, failed = delete_all_objects(client, delete_candidates, dry_run=True)
-        print(f"\n[*] 模拟运行完成，共 {len(delete_candidates)} 个文件将被删除")
+        print(f"\n[*] 模拟运行：前缀 '{del_prefix}' 共 {len(delete_candidates)} 个文件")
+        print(f"    本地已有副本、将自动删除 : {len(local_have)} 个")
+        print(f"    本地无副本、默认跳过     : {len(local_missing)} 个"
+              + ("（除非显式 --delete-force）" if not args.delete_force else "（--delete-force 已开启，将一并删除）"))
+        delete_all_objects(client, local_have, dry_run=True)
+        if args.delete_force and local_missing:
+            delete_all_objects(client, local_missing, dry_run=True)
+        print(f"\n[*] 模拟运行完成，未执行任何实际删除。")
         return
 
-    local_have, local_missing = classify_delete_candidates(delete_candidates, output_dir, extra_search_dirs)
 
     if local_have:
         print(f"\n[*] 检测到 {len(local_have)} 个文件在本地已有副本，自动从 R2 删除...")
@@ -631,19 +738,24 @@ def run_delete_flow(client, output_dir, delete_candidates, del_prefix, args,
 
         should_delete_missing = False
         if missing_decision is not None:
-            # Web 端已在页面上完成 y/N 选择，这里直接执行决策，绝不阻塞等待终端输入
+            # 预留的显式参数（当前全库暂无调用方传入），一旦显式传入即按其决策执行，
+            # 绝不阻塞等待终端输入；未传入时才走下方 --delete-force / TTY 交互分支
             should_delete_missing = bool(missing_decision)
             action = "删除" if should_delete_missing else "跳过"
-            print(f"\n[*] 已按网页交互决策{action} {len(local_missing)} 个本地无副本的文件")
+            print(f"\n[*] 已按显式交互决策{action} {len(local_missing)} 个本地无副本的文件")
         elif args.delete_force:
             should_delete_missing = True
+        elif not sys.stdin.isatty():
+            # M18：非 TTY 环境（CI / Web worker）明确默认「跳过孤本」，
+            # 不再依赖 worker 对 input() 的全局猴子补丁这一脆弱巧合。
+            print("\n[*] 非交互环境，默认跳过本地无副本的文件（如需删除请显式 --delete-force）")
         else:
             try:
                 answer = input(f"\n❓ 本地没有上述 {len(local_missing)} 个文件的副本，是否仍从 R2 删除？(y/N): ").strip().lower()
                 if answer in ("y", "yes"):
                     should_delete_missing = True
             except (EOFError, KeyboardInterrupt):
-                print("\n[*] 已取消")
+                print("\n[*] 输入不可用，默认跳过本地无副本的文件")
 
         if should_delete_missing:
             print(f"\n[*] 开始从 R2 删除 {len(local_missing)} 个本地无副本的文件...")
@@ -677,6 +789,15 @@ def _confirm_listing(prefix, args):
         return False
 
 
+def _list_or_abort(list_fn, **kwargs):
+    """列举清单不完整时以非零状态终止，绝不把部分清单当完整清单使用。"""
+    try:
+        return list_fn(**kwargs)
+    except RuntimeError as e:
+        print(f"[-] {e}")
+        sys.exit(1)
+
+
 def main():
     setup_console_utf8()
     script_start_time = time.time()
@@ -708,7 +829,16 @@ def main():
     pdf_dir = PDF_BASE_DIR
     output_dir = args.output if args.output else pdf_dir
 
-    if not args.delete_only and not args.delete:
+    # S2 修复：只有「交互式 TTY 且未显式指定任何业务参数」时才弹菜单。
+    # 原实现在任何非 delete 参数组合下都强制 input()，CI/计划任务等无 TTY
+    # 环境抛 EOFError 后直接 return，零操作却以退出码 0「静默成功」。
+    _explicit_action_args = any([
+        getattr(args, 'year', None), getattr(args, 'max', None),
+        getattr(args, 'output', None),
+        getattr(args, 'no_resume', False), getattr(args, 'dry_run', False),
+    ])
+    if (not args.delete_only and not args.delete
+            and sys.stdin.isatty() and not _explicit_action_args):
         try:
             print(f"\n{'=' * 50}")
             print("请选择操作：")
@@ -719,8 +849,8 @@ def main():
             if choice == "2":
                 args.delete_only = True
         except (EOFError, KeyboardInterrupt):
-            print("\n[*] 已取消")
-            return
+            # 非交互输入不可用时不取消任务，按「回车默认下载」继续
+            print("\n[*] 无法读取交互输入，按默认「下载 PDF」继续。")
 
     print("[*] 初始化 R2 客户端...")
     client = get_r2_client()
@@ -735,7 +865,7 @@ def main():
         print(f"[*] 仅删除模式，前缀: {del_prefix}")
         show_details = _confirm_listing(del_prefix, args)
         print("[*] 正在列出 R2 中的文件...")
-        delete_candidates = list_all_objects(client, prefix=del_prefix)
+        delete_candidates = _list_or_abort(list_all_objects, client=client, prefix=del_prefix)
         print(f"[*] 找到 {len(delete_candidates)} 个文件")
         run_delete_flow(client, output_dir, delete_candidates, del_prefix, args,
                         show_details=show_details, extra_search_dirs=[pdf_dir])
@@ -745,7 +875,7 @@ def main():
 
     show_details = _confirm_listing(prefix, args)
     print(f"[*] 正在列出 R2 中的 PDF 文件 (前缀: {prefix})...")
-    pdfs = list_all_pdfs(client, prefix=prefix, max_keys=args.max)
+    pdfs = _list_or_abort(list_all_pdfs, client=client, prefix=prefix, max_keys=args.max)
     print(f"[*] 找到 {len(pdfs)} 个 PDF 文件")
 
     resume = not args.no_resume
@@ -755,7 +885,7 @@ def main():
         del_prefix = args.delete_prefix if args.delete_prefix else prefix
         if args.delete_prefix:
             print(f"[*] 正在列出前缀 '{del_prefix}' 下的所有文件...")
-            delete_candidates = list_all_objects(client, prefix=del_prefix)
+            delete_candidates = _list_or_abort(list_all_objects, client=client, prefix=del_prefix)
         else:
             delete_candidates = pdfs
 

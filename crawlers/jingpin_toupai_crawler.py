@@ -20,6 +20,9 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
     # 站点 2026-12 改版后旧分类 ID 全部失效，旧集群域名 pms.532862.xyz
     # 不再提供可用的列表接口，这里只保留当前可用的新集群域名。
     _OLD_CLUSTER_CATEGORIES = set()
+    # 站点拦截页标记（含 2026-12 改版后的栏目错误/页面未找到），
+    # 统一常量供列表页与详情页判定及域名刷新复用。
+    _INVALID_MARKERS = ("正在检测", "页面跳转中", "栏目ID错误", "页面未找到")
 
     def __init__(self, db_manager):
         super().__init__(db_manager, "jingpin_toupai")
@@ -73,29 +76,33 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
                 proxies = None
                 if attempt < max_retries - 1:
                     from config import get_effective_proxy
-                    proxies = get_effective_proxy()
+                    proxies = get_effective_proxy(source=self.source_name)
 
                 try:
                     self.log.info("[*] 正在拉取列表页 (尝试 %s/%s): %s", attempt + 1, max_retries, url)
-                    r = requests.get(url, headers=headers, impersonate="chrome120", timeout=20, proxies=proxies)
+                    r = requests.get(url, headers=headers, impersonate="chrome120", timeout=(4.0, 20), proxies=proxies)
                     r.encoding = 'utf-8'
                     if r.status_code == 200:
-                        decrypted = self.decrypt_html(r.text)
+                        # H6：HTTP 200 明文页可能直接包含 j_b64 变量，必须直接作为输入，
+                        # 不能因为没有整页加密就把 r.text 判为解密失败。
+                        html_input = r.text if "var j_b64 = '" in r.text else self.decrypt_html(r.text)
                         # 跳转页可能是加密的（解密后可见标记），也可能直接是
                         # 明文 HTML；两种形态都要先尝试刷新域名，不能只检查
                         # 解密成功的结果。
-                        invalid_markers = ("正在检测", "页面跳转中", "栏目ID错误", "页面未找到")
-                        content_to_check = decrypted or r.text
+                        invalid_markers = self._INVALID_MARKERS
+                        content_to_check = html_input or r.text
                         if content_to_check and any(m in content_to_check for m in invalid_markers):
                             if self._update_domains_from_redirect(content_to_check):
                                 self.log.info("[+] 检测到跳转线路更新，重新拉取列表页...")
                                 url = self._format_list_url(self.current_class, page_num)
+                                # E8: 域名已变更，必须重建 headers，避免 Referer 仍指向旧域名
+                                headers = self._build_headers()
                                 continue
                             # 域名刷新失败时绝不能把拦截页当正常列表页返回，
                             # 否则 parse_list_page 会解析为空并连续触发熔断。
                             self.log.warning("[-] 列表页为跳转拦截页且未能刷新域名，丢弃本次响应")
-                        elif decrypted:
-                            return decrypted
+                        elif html_input:
+                            return html_input
                         else:
                             self.log.error("[-] 列表页解密失败")
                     else:
@@ -157,7 +164,8 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
 
     def process_sub_page_if_needed(self, raw_item, idx):
         """提取详情页数据并进行解密和 PDF 渲染"""
-        sub_url = raw_item['url'] if isinstance(raw_item, dict) else raw_item
+        original_url = raw_item['url'] if isinstance(raw_item, dict) else raw_item
+        sub_url = original_url
         
         # 确保详情页 URL 与当前可用域名同步
         from urllib.parse import urlparse, urlunparse
@@ -175,14 +183,15 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
             proxies = None
             if attempt < max_retries - 1:
                 from config import get_effective_proxy
-                proxies = get_effective_proxy()
+                proxies = get_effective_proxy(source=self.source_name)
 
             try:
-                r = requests.get(sub_url, headers=headers, impersonate="chrome120", timeout=20, proxies=proxies)
+                r = requests.get(sub_url, headers=headers, impersonate="chrome120", timeout=(4.0, 20), proxies=proxies)
                 r.encoding = 'utf-8'
                 if r.status_code == 200:
-                    html_text = self.decrypt_html(r.text)
-                    invalid_markers = ("正在检测", "页面跳转中", "栏目ID错误", "页面未找到")
+                    # H6：明文详情页同样可能直接内嵌 j_b64，优先原样解析。
+                    html_text = r.text if "var j_b64 = '" in r.text else self.decrypt_html(r.text)
+                    invalid_markers = self._INVALID_MARKERS
                     content_to_check = html_text or r.text
                     if content_to_check and any(m in content_to_check for m in invalid_markers):
                         # 详情页同样可能返回 200 的反爬跳转页，刷新域名后
@@ -190,6 +199,8 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
                         if self._update_domains_from_redirect(content_to_check):
                             current_netloc = urlparse(self.base_domain).netloc
                             sub_url = urlunparse(parsed._replace(netloc=current_netloc))
+                            # E8: 域名已变更，重建 headers，Referer 使用更新后的 base_domain
+                            headers = self._build_headers(referer=self.base_domain + "/")
                             html_text = None
                             continue
                         self.log.warning("[-] 详情页为跳转拦截页且未能刷新域名，丢弃本次响应")
@@ -201,8 +212,15 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
                     self._rotate_domain()
                     current_netloc = urlparse(self.base_domain).netloc
                     sub_url = urlunparse(parsed._replace(netloc=current_netloc))
-            except Exception:
-                pass
+                    # 域名切换后必须重建 headers，否则 Referer 仍指向旧域名
+                    headers = self._build_headers(referer=self.base_domain + "/")
+            except Exception as e:
+                self.log.warning("[-] 抓取详情页异常 (尝试 %s/%s, URL=%s): %s",
+                                 attempt + 1, max_retries, sub_url, e)
+                from config import is_proxy_manager_enabled
+                if proxies and is_proxy_manager_enabled():
+                    from utils.proxy_manager import get_proxy_manager
+                    self._report_proxy_failure(proxies, manager=get_proxy_manager())
             if attempt < max_retries - 1:
                 time.sleep(random.uniform(0.5, 1.5))
 
@@ -237,7 +255,7 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
             # 该网站的 "tm" 字段就是其解密出来的磁力链接
             resource_link = str(data.get('tm') or '').strip()
             if not resource_link:
-                self.log.error("[%s] 详情页缺少磁力链接，跳过该条记录: %s", idx, sub_url)
+                self.log.error("[%s] 详情页缺少磁力链接，跳过该条记录: %s", idx, original_url)
                 return False, None
             size = str(data.get('ts') or '').strip()
             res_format = str(data.get('tr') or '').strip()
@@ -254,7 +272,8 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
                         date_str=pub_time,
                         resource_link=resource_link,
                         category=category,
-                        url=sub_url,
+                        # M14：改写域名只用于请求/PDF，落库保留列表页原始 URL。
+                        url=original_url,
                         pdf_path=''
                     )
                     if size:
@@ -278,7 +297,8 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
                 date_str=pub_time,
                 resource_link=resource_link,
                 category=category,
-                url=sub_url,
+                # M14：改写域名只用于请求/PDF，落库保留列表页原始 URL。
+                url=original_url,
                 pdf_path=pdf_path
             )
 
@@ -316,6 +336,16 @@ class JingpinToupaiCrawler(PlaywrightBaseCrawler, DomainRotationMixin, DecryptMi
             if self._domain_matches_current_cluster(self.base_domain):
                 return
         self.log.warning("[!] 未找到与当前分类同集群的可用域名，保留当前域名继续尝试")
+
+    def _update_domains_from_redirect(self, content):
+        """让基类识别本站「栏目ID错误 / 页面未找到」拦截页并刷新域名。
+
+        基类只把「正在检测」等标记视为跳转页；本站改版后这两种标记同样
+        表示当前域名已失效，补齐基类标记后再交由基类提取并更新域名列表。
+        """
+        if content and any(marker in content for marker in ("栏目ID错误", "页面未找到")):
+            content = "正在检测\n" + content
+        return super()._update_domains_from_redirect(content)
 
     def before_category_crawl(self, category):
         """爬取分类前的准备工作：确保所有新分类都在新集群域名下。"""

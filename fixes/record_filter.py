@@ -35,6 +35,7 @@
 """
 
 import argparse
+import json
 import os
 import re
 import sqlite3
@@ -116,7 +117,9 @@ def get_all_duplicates(conn: sqlite3.Connection, column: ColumnSpec, columns: Li
         for row in rows:
             record = dict(zip(columns, row))
             record["_dup_column"] = f"{col1}+{col2}"
-            record["_group_key"] = f"{record.get(col1, '')}|||{record.get(col2, '')}"
+            record["_group_key"] = json.dumps(
+                [record.get(col1, ""), record.get(col2, "")], ensure_ascii=False
+            )
             result.append(record)
         return result
 
@@ -152,6 +155,7 @@ def print_dup_summary(records: List[Dict[str, Any]], column: ColumnSpec, label: 
         print_success(f"未发现 {label} 重复记录。")
         return
 
+    # _group_key 为 json.dumps 编码的结构化键（复合键编码为 JSON 数组），类型仍为 str
     groups: Dict[str, List[Dict[str, Any]]] = {}
     for rec in records:
         groups.setdefault(rec["_group_key"], []).append(rec)
@@ -161,7 +165,7 @@ def print_dup_summary(records: List[Dict[str, Any]], column: ColumnSpec, label: 
     print("  " + "─" * 58)
     for idx, (key, group) in enumerate(groups.items(), 1):
         if is_composite:
-            parts = key.split("|||", 1)
+            parts = json.loads(key)
             t_part = parts[0][:60] if len(parts) > 0 else ""
             l_part = (parts[1][:60] + "...") if len(parts) > 1 and len(parts[1]) > 60 else (parts[1] if len(parts) > 1 else "")
             print(f"  [{idx}] 标题: {t_part}")
@@ -181,6 +185,7 @@ def print_dup_detail(records: List[Dict[str, Any]], column: ColumnSpec) -> None:
     if not records:
         print_step("暂无重复记录明细。")
         return
+    # _group_key 为 json.dumps 编码的结构化键（复合键编码为 JSON 数组），类型仍为 str
     groups: Dict[str, List[Dict[str, Any]]] = {}
     for rec in records:
         groups.setdefault(rec["_group_key"], []).append(rec)
@@ -191,7 +196,7 @@ def print_dup_detail(records: List[Dict[str, Any]], column: ColumnSpec) -> None:
     for idx, (key, group) in enumerate(groups.items(), 1):
         print("\n" + "=" * 60)
         if is_composite:
-            parts = key.split("|||", 1)
+            parts = json.loads(key)
             print(f"  重复组 [{idx}] - 标题: {parts[0] if len(parts) > 0 else ''}")
             if len(parts) > 1:
                 print(f"                   链接: {parts[1]}")
@@ -230,6 +235,7 @@ def plan_duplicate_deletions(
     if not records:
         return [], []
 
+    # _group_key 为 json.dumps 编码的结构化键（复合键编码为 JSON 数组），类型仍为 str
     groups: Dict[str, List[Dict[str, Any]]] = {}
     for rec in records:
         groups.setdefault(rec["_group_key"], []).append(rec)
@@ -384,7 +390,7 @@ def export_duplicates(records: List[Dict[str, Any]], tag: str, as_csv: bool = Fa
         return export_to_csv(records, filename)
     else:
         filename = f"record_duplicates_{tag}_{ts}.db"
-        return export_records_to_db(records, filename, table_name="duplicate_resources")
+        return export_records_to_db(records, filename, table_name="duplicate_resources", unique_col=None)
 
 
 def run_duplicates_menu(args=None) -> None:
@@ -522,7 +528,12 @@ def run_duplicates_menu(args=None) -> None:
             only_no_pdf = (mode_input == "2")
             only_http = (mode_input == "3")
 
+            # 多维去重预估不能直接沿用菜单启动时的快照；执行前先按当前库重扫所选字段
+            for col_key, col_label, key_tag in targets:
+                all_dup_data[key_tag] = get_all_duplicates(conn, col_key, columns)
+
             grand_records = 0
+            pred_union: set = set()
             grand_pdfs_k, grand_bytes_k = 0, 0
             grand_pdfs_o, grand_bytes_o = 0, 0
             overview_lines = []
@@ -532,6 +543,7 @@ def run_duplicates_menu(args=None) -> None:
                 if not recs:
                     continue
                 ids_del, _ = plan_duplicate_deletions(recs, keep_newest=True, only_no_pdf=only_no_pdf, only_http=only_http)
+                pred_union.update(ids_del)
                 n_groups = len({r["_group_key"] for r in recs})
                 pdfs_k, bytes_k = collect_pdf_stats(recs, keep_oldest=False, only_no_pdf=only_no_pdf, only_http=only_http)
                 pdfs_o, bytes_o = collect_pdf_stats(recs, keep_oldest=True, only_no_pdf=only_no_pdf, only_http=only_http)
@@ -549,11 +561,13 @@ def run_duplicates_menu(args=None) -> None:
                         f"      保留最新: 级联删 PDF {pdfs_k} 个, 释放空间 {format_size(bytes_k)}\n"
                         f"      保留最旧: 级联删 PDF {pdfs_o} 个, 释放空间 {format_size(bytes_o)}"
                     )
-                grand_records += len(ids_del)
                 grand_pdfs_k += pdfs_k
                 grand_bytes_k += bytes_k
                 grand_pdfs_o += pdfs_o
                 grand_bytes_o += bytes_o
+
+            # 多维交叉重复会跨字段重复计数，摘要只按合并后的唯一记录 ID 统计
+            grand_records = len(pred_union)
 
             if not grand_records:
                 print_step("所选类型没有可清理的重复记录。")
@@ -585,6 +599,28 @@ def run_duplicates_menu(args=None) -> None:
             print("    o - 优先保留优质/含 PDF 记录 > 最旧入库 (ID 最小)，删除其余副本")
             keep_input = input("  请选择 [k/o] (默认 k): ").strip().lower()
             keep_newest = (keep_input != "o")
+
+            # 用户确认策略后、备份与真正删除前，按最终策略重新扫描并合并计划，
+            # 防止菜单阶段快照过期或跨维度重复导致摘要口径与执行不一致。
+            latest_union: set = set()
+            for col_key, col_label, key_tag in targets:
+                latest_recs = get_all_duplicates(conn, col_key, columns)
+                all_dup_data[key_tag] = latest_recs
+                latest_ids, _ = plan_duplicate_deletions(
+                    latest_recs, keep_newest=keep_newest,
+                    only_no_pdf=only_no_pdf, only_http=only_http
+                )
+                latest_union.update(latest_ids)
+            if latest_union != pred_union:
+                print_warning(
+                    f"执行前检测到重复数据变化，已按最新快照重算：合并预计删除 {len(latest_union)} 条"
+                    f"（原预估 {grand_records} 条）。"
+                )
+            grand_records = len(latest_union)
+            if not grand_records:
+                print_step("执行前重扫后已无重复记录，取消去重。")
+                pause_for_user()
+                continue
 
             # 备份数据库
             backup_db(db_path, prefix_tag="duplicates_clean")
@@ -681,6 +717,7 @@ def run_duplicates_cli(args) -> None:
     print("=" * 60)
 
     total_pred_del = 0
+    pred_union: set = set()
     for col_key, col_label, key_tag in selected_fields:
         recs = get_all_duplicates(conn, col_key, columns)
         print_dup_summary(recs, col_key, col_label)
@@ -688,7 +725,8 @@ def run_duplicates_cli(args) -> None:
             ids_del, _ = plan_duplicate_deletions(
                 recs, keep_newest=(keep_strategy == "newest"), only_no_pdf=only_no_pdf, only_http=only_http
             )
-            total_pred_del += len(ids_del)
+            pred_union.update(ids_del)
+            total_pred_del = len(pred_union)
         if export_db_flag:
             export_duplicates(recs, tag=key_tag, as_csv=False)
         if export_csv_flag:
@@ -708,6 +746,23 @@ def run_duplicates_cli(args) -> None:
 
     # 正式执行去重
     backup_db(db_path, prefix_tag="cli_dedup")
+
+    # 执行前按最终策略重新扫描，合并多字段计划后再逐维删除，避免快照过期导致口径漂移
+    run_union: set = set()
+    for col_key, col_label, key_tag in selected_fields:
+        fresh_recs = get_all_duplicates(conn, col_key, columns)
+        fresh_ids, _ = plan_duplicate_deletions(
+            fresh_recs, keep_newest=(keep_strategy == "newest"),
+            only_no_pdf=only_no_pdf, only_http=only_http
+        )
+        run_union.update(fresh_ids)
+    if run_union != pred_union:
+        print_warning(
+            f"执行前已重新扫描，合并后预计删除 {len(run_union)} 条（原预估 {total_pred_del} 条）。"
+        )
+    else:
+        print_step(f"执行前已重新扫描，合并口径与预估一致：预计删除 {len(run_union)} 条。")
+
     total_del_rec, total_del_pdf, total_fail, total_bytes = 0, 0, 0, 0
 
     for col_key, col_label, key_tag in selected_fields:
@@ -773,7 +828,7 @@ def export_fanhao_records(matches: List[Tuple[str, Dict[str, Any]]], columns: Li
         return export_to_csv(records_with_fanhao, filename)
     else:
         filename = output_path or f"fanhao_export_{ts}.db"
-        return export_records_to_db(records_with_fanhao, filename, table_name="resources", unique_col="url")
+        return export_records_to_db(records_with_fanhao, filename, table_name="resources", unique_col=None)
 
 
 def delete_fanhao_records(
@@ -902,36 +957,42 @@ def interactive_menu() -> None:
             run_duplicates_menu()
         elif choice == "2":
             db_path = get_db_path()
+            if not os.path.exists(db_path):
+                print_error(f"数据库文件不存在: {db_path}")
+                pause_for_user()
+                continue
+
             conn = get_connection(db_path)
-            total = get_total_count(conn)
-            print_step(f"正在扫描数据库番号: {db_path} (共 {total} 条)...")
-            matches, columns = scan_fanhao_records(conn)
-            print_step(f"找到含番号记录: {len(matches)} 条")
+            try:
+                total = get_total_count(conn)
+                print_step(f"正在扫描数据库番号: {db_path} (共 {total} 条)...")
+                matches, columns = scan_fanhao_records(conn)
+                print_step(f"找到含番号记录: {len(matches)} 条")
 
-            if matches:
-                prefix_stats: Dict[str, int] = {}
-                for fanhao, _ in matches:
-                    prefix = re.sub(r"[\d\-_ ].*$", "", fanhao).upper() or fanhao.upper()
-                    prefix_stats[prefix] = prefix_stats.get(prefix, 0) + 1
-                print("\n[*] 番号前缀分布 (Top 20):")
-                for prefix, count in sorted(prefix_stats.items(), key=lambda x: -x[1])[:20]:
-                    print(f"    {prefix:<12s} : {count:5d} 条")
+                if matches:
+                    prefix_stats: Dict[str, int] = {}
+                    for fanhao, _ in matches:
+                        prefix = re.sub(r"[\d\-_ ].*$", "", fanhao).upper() or fanhao.upper()
+                        prefix_stats[prefix] = prefix_stats.get(prefix, 0) + 1
+                    print("\n[*] 番号前缀分布 (Top 20):")
+                    for prefix, count in sorted(prefix_stats.items(), key=lambda x: -x[1])[:20]:
+                        print(f"    {prefix:<12s} : {count:5d} 条")
 
-                print("\n  操作选项:")
-                print("    1. 导出匹配记录到独立 SQLite 数据库 (默认 .db)")
-                print("    2. 导出匹配记录到 CSV 审计表")
-                print("    3. 批量删除匹配记录（【强制级联删除关联 PDF】）")
-                print("    0. 返回主菜单")
+                    print("\n  操作选项:")
+                    print("    1. 导出匹配记录到独立 SQLite 数据库 (默认 .db)")
+                    print("    2. 导出匹配记录到 CSV 审计表")
+                    print("    3. 批量删除匹配记录（【强制级联删除关联 PDF】）")
+                    print("    0. 返回主菜单")
 
-                sub_c = input("  请选择 [0-3]: ").strip()
-                if sub_c == "1":
-                    export_fanhao_records(matches, columns, as_csv=False)
-                elif sub_c == "2":
-                    export_fanhao_records(matches, columns, as_csv=True)
-                elif sub_c == "3":
-                    delete_fanhao_records(conn, matches, is_run=True, force=False)
-
-            conn.close()
+                    sub_c = input("  请选择 [0-3]: ").strip()
+                    if sub_c == "1":
+                        export_fanhao_records(matches, columns, as_csv=False)
+                    elif sub_c == "2":
+                        export_fanhao_records(matches, columns, as_csv=True)
+                    elif sub_c == "3":
+                        delete_fanhao_records(conn, matches, is_run=True, force=False)
+            finally:
+                conn.close()
             pause_for_user()
 
 
@@ -980,4 +1041,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

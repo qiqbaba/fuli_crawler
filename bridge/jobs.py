@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -129,8 +130,22 @@ def create_job(tool_id: str, raw_params: Dict[str, Any]) -> Job:
         if active >= MAX_CONCURRENT:
             raise RuntimeError(f"同时运行的任务已达上限 {MAX_CONCURRENT}，请等待现有任务结束")
         if len(_JOBS) >= MAX_JOBS:
-            finished = [j for j in _JOBS.values() if j.status in TERMINAL_STATUSES]
-            for old in sorted(finished, key=lambda j: j.created_at)[: len(_JOBS) - MAX_JOBS + 1]:
+            need_evict = len(_JOBS) - MAX_JOBS + 1
+            finished = sorted(
+                (j for j in _JOBS.values() if j.status in TERMINAL_STATUSES),
+                key=lambda j: j.created_at,
+            )
+            # 优先淘汰最旧的终态任务；若终态不足（如大量任务卡在 cancelling），
+            # 继续按创建时间淘汰最旧任务，确保 _JOBS 不会无限增长。
+            evict_list = finished[:need_evict]
+            if len(evict_list) < need_evict:
+                evict_ids = {j.id for j in evict_list}
+                remaining = sorted(
+                    (j for j in _JOBS.values() if j.id not in evict_ids),
+                    key=lambda j: j.created_at,
+                )
+                evict_list.extend(remaining[: need_evict - len(evict_list)])
+            for old in evict_list:
                 _JOBS.pop(old.id, None)
         job = Job(
             id=uuid.uuid4().hex[:12], tool_id=tool_id, title=tool.title,
@@ -184,20 +199,30 @@ def _execute(job: Job) -> None:
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"
 
+    # stdout/stderr 重定向到临时文件，父进程轮询增量读取。原实现用管道并
+    # for line in proc.stdout 等 EOF：worker 主进程退出后，Playwright/Chromium
+    # 等后代仍持有写端，读取循环永久阻塞，任务永不进入终态（M24）。
+    log_fd, log_path = tempfile.mkstemp(prefix="bridge-job-", suffix=".log")
+    proc: Optional[subprocess.Popen] = None
     try:
-        proc = subprocess.Popen(
-            command,
-            cwd=PROJECT_ROOT,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            env=env,
-        )
+        with os.fdopen(log_fd, "w", encoding="utf-8", errors="replace") as log_file:
+            proc = subprocess.Popen(
+                command,
+                cwd=PROJECT_ROOT,
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                env=env,
+            )
     except Exception as exc:
+        try:
+            os.close(log_fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(log_path)
+        except OSError:
+            pass
         with job.lock:
             job.status = "failed"
             job.error = str(exc)
@@ -217,10 +242,19 @@ def _execute(job: Job) -> None:
 
     code = -1
     try:
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            job.append(line.rstrip("\r\n"))
-        code = proc.wait()
+        with open(log_path, "r", encoding="utf-8", errors="replace") as reader:
+            while True:
+                line = reader.readline()
+                if line:
+                    job.append(line.rstrip("\r\n"))
+                    continue
+                if proc.poll() is not None:
+                    # 进程已退出：把临时文件里的尾部日志读尽后结束轮询
+                    for tail in reader:
+                        job.append(tail.rstrip("\r\n"))
+                    code = proc.returncode if proc.returncode is not None else -1
+                    break
+                time.sleep(0.2)
     except Exception as exc:
         with job.lock:
             job.error = str(exc)
@@ -233,6 +267,10 @@ def _execute(job: Job) -> None:
                 pass
         code = proc.poll() if proc.poll() is not None else -1
     finally:
+        try:
+            os.unlink(log_path)
+        except OSError:
+            pass
         with job.lock:
             # 进程已成功退出（code==0）时即便用户点了取消也不应标记为 cancelled；
             # 这通常只是任务刚结束、_execute 尚未写终态时的收尾竞态。
@@ -263,9 +301,8 @@ def cancel_job(job_id: str) -> Optional[Job]:
     with job.lock:
         if job.status in TERMINAL_STATUSES:
             return job
-        # 进程已退出但终态尚未写入时，不要把任务改成 cancelling
-        if job.proc is not None and job.proc.poll() is not None:
-            return job
+        # 只有终态才早退：进程 poll() 非 None 但 _execute 尚未写完终态时，
+        # 取消请求不能被静默丢弃，否则任务会停在中间态（M24）。
         job.status = "cancelling"
         proc = job.proc
     if proc is not None and proc.poll() is None:

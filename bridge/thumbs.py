@@ -9,17 +9,21 @@ from __future__ import annotations
 import hashlib
 import os
 import tempfile
-from typing import Optional
+from typing import Optional, Tuple
 
-from config import PROJECT_ROOT, PDF_BASE_DIR
+from config import PROJECT_ROOT, get_pdf_base_dir
 
 from .db import resolve_pdf_path
 
 THUMB_CACHE_DIR = os.path.join(PROJECT_ROOT, "cache", "pdf_thumbs")
 
-_ALLOWED_ROOTS = tuple(
-    os.path.normcase(os.path.realpath(root)) for root in (PDF_BASE_DIR, PROJECT_ROOT)
-)
+
+def _allowed_roots() -> Tuple[str, ...]:
+    """每次请求都重新解析 PDF 根目录，避免 cloud 模式切换后沿用旧白名单。"""
+    return tuple(
+        os.path.normcase(os.path.realpath(root))
+        for root in (get_pdf_base_dir(), PROJECT_ROOT)
+    )
 
 
 def resolve_for_request(raw_path: str) -> Optional[str]:
@@ -30,7 +34,7 @@ def resolve_for_request(raw_path: str) -> Optional[str]:
     real = os.path.normcase(os.path.realpath(resolved))
     if not real.lower().endswith(".pdf"):
         return None
-    for root in _ALLOWED_ROOTS:
+    for root in _allowed_roots():
         if real == root:
             return resolved
         # 盘符根（如 E:\）已自带尾部分隔符，直接 + os.sep 会得到 E:\\，
@@ -49,7 +53,11 @@ def render_page(real_path: str, page: int, dpi: int, quality: int) -> Optional[b
     """
     os.makedirs(THUMB_CACHE_DIR, exist_ok=True)
     mtime = os.path.getmtime(real_path)
-    key = hashlib.md5(f"{real_path}_{mtime}_{dpi}_{quality}".encode("utf-8")).hexdigest()
+    # 缓存键必须与 fixes/warmup_pdf_cache._thumb_key 完全一致：
+    # 统一用 normcase(abspath(path))，避免 Windows 大小写/分隔符差异导致
+    # 预热写入的键与浏览端读取的键不匹配、预热失效。
+    normalized_path = os.path.normcase(os.path.abspath(real_path))
+    key = hashlib.md5(f"{normalized_path}_{mtime}_{dpi}_{quality}".encode("utf-8")).hexdigest()
     cache_path = os.path.join(THUMB_CACHE_DIR, f"{key}_{page}.jpg")
 
     if os.path.isfile(cache_path):

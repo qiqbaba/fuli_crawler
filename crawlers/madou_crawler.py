@@ -66,14 +66,15 @@ class MadouCrawler(DecryptSiteBaseCrawler):
             if title_match:
                 encrypted_title = title_match.group(1)
                 decrypted_title_html = self.decrypt_title(encrypted_title)
-                if decrypted_title_html:
+                # M28c: 仅当解密结果非空且不同于密文时采用；解密失败回退 DOM 文本
+                if decrypted_title_html and decrypted_title_html != encrypted_title:
                     soup_title = BeautifulSoup(decrypted_title_html, "html.parser")
                     for span in soup_title.find_all('span'):
                         style = span.get('style', '')
                         if 'display:none' in style.replace(' ', '').lower():
                             span.decompose()
                     title = soup_title.get_text().strip()
-            else:
+            if not title:
                 title = a.get_text().strip()
                 
             if not title:
@@ -99,7 +100,8 @@ class MadouCrawler(DecryptSiteBaseCrawler):
 
     def _extract_detail_metadata(self, detail_html, raw_item):
         """从详情页提取发布时间、大小、格式（麻豆兼容两种 HTML 结构）"""
-        date_str = raw_item['date_str']
+        # L15: raw_item 可能是非 dict 或缺键，安全取值并统一转为字符串
+        date_str = str((raw_item.get('date_str') if isinstance(raw_item, dict) else None) or '')
         size_val = ""
         res_format = ""
 

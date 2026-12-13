@@ -1,6 +1,6 @@
 import re
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from crawlers.base_crawler import DecryptSiteBaseCrawler, CrawlConfig
 
@@ -39,24 +39,12 @@ class JingpinCrawler(DecryptSiteBaseCrawler):
 
         soup = BeautifulSoup(list_page_content, "lxml")
         
-        # 1. 优先按传统类名查找
-        ul = soup.find('ul', class_='bt_ul') or soup.find('ul', class_='list')
-        
-        # 2. 适配新版结构：从 <div class="movie_list"> 容器查找 <ul>
-        if not ul:
-            movie_list_div = soup.find('div', class_='movie_list')
-            if movie_list_div:
-                ul = movie_list_div.find('ul')
-
-        # 3. 兜底查找：遍历所有 ul，排除 pagination 分页控件，匹配详情链接 (支持 /html/ 与 movie.php)
-        if not ul:
-            for u in soup.find_all('ul'):
-                classes = u.get('class') or []
-                if 'pagination' in classes:
-                    continue
-                if u.find('a', href=re.compile(r'(/html/|movie\.php\?)')):
-                    ul = u
-                    break
+        # M15：候选 ul 按优先级统一筛选，排除 pagination 分页控件并要求包含详情链接。
+        ul = self._find_detail_list_ul(
+            soup,
+            preferred_classes=('bt_ul', 'list'),
+            container_classes=('movie_list',)
+        )
 
         if not ul:
             return []
@@ -91,7 +79,10 @@ class JingpinCrawler(DecryptSiteBaseCrawler):
                 title_match = re.search(r"d\(['\"](.*?)['\"]", script_text)
                 if title_match:
                     encrypted_title = title_match.group(1)
-                    title = self.decrypt_title(encrypted_title)
+                    # M28b: 解密失败回退 DOM 文本，避免密文当标题入库
+                    decoded = self.decrypt_title(encrypted_title)
+                    if decoded and decoded != encrypted_title:
+                        title = decoded
 
             if not title:
                 title = a.get_text().strip()
@@ -117,7 +108,8 @@ class JingpinCrawler(DecryptSiteBaseCrawler):
 
     def _should_rewrite_url(self, netloc):
         """判断是否应使用当前域名重写 URL"""
-        if "jpbt3.com" in self.base_domain:
+        main_netloc = urlparse(self.main_domain).netloc if getattr(self, "main_domain", None) else ""
+        if main_netloc and main_netloc in self.base_domain:
             return False
         return any(d in netloc for d in self.domains)
 

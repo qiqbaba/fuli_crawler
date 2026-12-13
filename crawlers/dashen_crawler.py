@@ -16,6 +16,8 @@ class DashenCrawler(DecryptSiteBaseCrawler):
     CATEGORIES = ["guochan", "oumei"]
     default_end_page = 50
     default_workers = 8
+    # 历史镜像域名：旧条目 URL 仍可能带这些域名，需按当前集群域名重写
+    _LEGACY_DOMAINS = ("336292.xyz", "638552.xyz")
 
     def __init__(self, db_manager):
         config = CrawlConfig(
@@ -64,33 +66,6 @@ class DashenCrawler(DecryptSiteBaseCrawler):
         pattern = re.compile(r'<script[^>]*>\s*document\.write\(d\(\s*[\'"](.*?)[\'"]\s*\)\);?\s*</script>', re.DOTALL)
         decrypted_replaced = pattern.sub(repl_script, decrypted)
         return decrypted_replaced
-
-    def _decrypt_title(self, title_enc: str) -> str:
-        """解密标题：新版为倒序 Base64 UTF-8，旧版为正序 Base64"""
-        if not title_enc:
-            return ""
-        # 1. 尝试新版倒序 Base64 解密 (atob(reversed))
-        try:
-            reversed_b64 = title_enc[::-1]
-            decoded_bytes = base64.b64decode(reversed_b64)
-            title = decoded_bytes.decode('utf-8', errors='ignore')
-            clean_title = self._clean_text_with_spans(title)
-            if clean_title:
-                return clean_title
-        except Exception:
-            pass
-
-        # 2. 尝试旧版正序 Base64 解密
-        try:
-            decoded_bytes = base64.b64decode(title_enc)
-            title = decoded_bytes.decode('utf-8', errors='ignore')
-            clean_title = self._clean_text_with_spans(title)
-            if clean_title:
-                return clean_title
-        except Exception:
-            pass
-
-        return title_enc.strip()
 
     def _clean_text_with_spans(self, text_html):
         """清除带有 display:none 的干扰 span 标签"""
@@ -164,7 +139,7 @@ class DashenCrawler(DecryptSiteBaseCrawler):
 
     def _should_rewrite_url(self, netloc):
         """判断是否应使用当前域名重写 URL"""
-        return any(d in netloc for d in self.domains) or "336292.xyz" in netloc or "638552.xyz" in netloc
+        return any(d in netloc for d in self.domains) or any(d in netloc for d in self._LEGACY_DOMAINS)
 
     def _get_category_map(self):
         return {"guochan": "国产", "oumei": "欧美"}
@@ -218,10 +193,10 @@ class DashenCrawler(DecryptSiteBaseCrawler):
                 proxies = None
                 if attempt < max_retries - 1:
                     from config import get_effective_proxy
-                    proxies = get_effective_proxy()
+                    proxies = get_effective_proxy(source=self.source_name)
 
                 try:
-                    response = requests.get(url, headers=headers, timeout=15, proxies=proxies, impersonate="chrome120")
+                    response = requests.get(url, headers=headers, timeout=(4.0, 15), proxies=proxies, impersonate="chrome120")
                     if response.status_code == 200:
                         decrypted = self.decrypt_html(response.text)
                         if decrypted and "正在检测" not in decrypted and "403 Forbidden" not in decrypted:
@@ -234,8 +209,14 @@ class DashenCrawler(DecryptSiteBaseCrawler):
                     elif response.status_code == 403:
                         self.log.warning("[!] 详情页返回 403，疑似触发反爬: %s", url)
                         break
-                except Exception:
-                    pass
+                except Exception as e:
+                    self.log.warning("[-] 详情页请求异常 (尝试 %s/%s, URL=%s): %s",
+                                     attempt + 1, max_retries, url, e)
+                    if proxies:
+                        from config import is_proxy_manager_enabled
+                        from utils.proxy_manager import get_proxy_manager
+                        if is_proxy_manager_enabled():
+                            self._report_proxy_failure(proxies, manager=get_proxy_manager())
                 time.sleep(random.uniform(1.5, 3.0))
 
             if detail_html:
@@ -303,8 +284,10 @@ class DashenCrawler(DecryptSiteBaseCrawler):
                 date_str = date_val
             size_val = d_data.get("size", "")
             res_format = d_data.get("resolution", "")
-            dec_title = self._decrypt_title(d_data.get("title_enc", "")) or self.decrypt_title(d_data.get("title_enc", ""))
-            if dec_title:
+            # H7：统一使用基类的正反序打分择优，避免自有倒序解码先返回乱码。
+            enc_title = str(d_data.get("title_enc", "") or "").strip()
+            dec_title = self.decrypt_title(enc_title)
+            if dec_title and dec_title != enc_title:
                 title = dec_title
 
         # 2. 如果新版未提取到磁力，兼容旧版详情页：先直接扫描
@@ -320,21 +303,22 @@ class DashenCrawler(DecryptSiteBaseCrawler):
                 download_url = urljoin(url, download_match.group(1))
                 magnet_link = self._fetch_magnet_from_download_page(download_url, url)
 
-            date_str_old, size_val_old, res_format_old = self._extract_detail_metadata(detail_html, raw_item)
-            # 列表页日期常常只有 MM-DD；详情页若解析出完整 YYYY-MM-DD，
-            # 应优先采用以修正跨年推断错误（与基类逻辑保持一致）。
-            if date_str_old:
-                d_old = str(date_str_old).strip()
-                d_current = str(date_str or "").strip()
-                if (
-                    re.match(r'^\d{4}-\d{2}-\d{2}', d_old)
-                    and not re.match(r'^\d{4}-\d{2}-\d{2}', d_current)
-                ):
-                    date_str = d_old
-            if not size_val and size_val_old:
-                size_val = size_val_old
-            if not res_format and res_format_old:
-                res_format = res_format_old
+        # 无论磁力从 SPA / 明文 / 下载页哪条路径命中，都补齐详情页元数据
+        date_str_old, size_val_old, res_format_old = self._extract_detail_metadata(detail_html, raw_item)
+        # 列表页日期常常只有 MM-DD；详情页若解析出完整 YYYY-MM-DD，
+        # 应优先采用以修正跨年推断错误（与基类逻辑保持一致）。
+        if date_str_old:
+            d_old = str(date_str_old).strip()
+            d_current = str(date_str or "").strip()
+            if (
+                re.match(r'^\d{4}-\d{2}-\d{2}', d_old)
+                and not re.match(r'^\d{4}-\d{2}-\d{2}', d_current)
+            ):
+                date_str = d_old
+        if not size_val and size_val_old:
+            size_val = size_val_old
+        if not res_format and res_format_old:
+            res_format = res_format_old
 
         if not magnet_link:
             self.log.error("[-] 在详情页中未能获取到有效磁力链接: %s", original_url)
@@ -348,7 +332,8 @@ class DashenCrawler(DecryptSiteBaseCrawler):
             date_str=date_str,
             resource_link=magnet_link,
             category=category,
-            url=url,
+            # M13：改写域名只用于请求/PDF，落库保留列表页原始 URL。
+            url=original_url,
             pikpak_link='',
             pdf_path=''
         )
@@ -388,11 +373,12 @@ class DashenCrawler(DecryptSiteBaseCrawler):
             proxies = None
             if attempt < max_retries - 1:
                 from config import get_effective_proxy
-                proxies = get_effective_proxy()
+                proxies = get_effective_proxy(source=self.source_name)
             try:
-                response = requests.get(download_url, headers=headers, timeout=15, proxies=proxies, impersonate="chrome120")
+                response = requests.get(download_url, headers=headers, timeout=(4.0, 15), proxies=proxies, impersonate="chrome120")
                 if response.status_code == 200:
-                    clean_html = self.decrypt_html(response.text)
+                    # H10: 明文/无超长 Base64 页面 decrypt_html 返回 None，回退原始响应避免 TypeError
+                    clean_html = self.decrypt_html(response.text) or response.text
                     magnet_match = re.search(r"magnet:\?xt=urn:btih:[A-Za-z0-9]+", clean_html)
                     if magnet_match:
                         return magnet_match.group(0)

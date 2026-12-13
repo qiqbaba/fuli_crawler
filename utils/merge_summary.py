@@ -4,6 +4,7 @@
 """
 import glob
 import json
+import math
 import os
 import sys
 from typing import Any, Dict, List
@@ -38,34 +39,56 @@ CATEGORY_REASON_LABELS = {
 }
 
 
+def _num(data, key):
+    """摘要数值字段容错：null / 空串 / 非数字 / 非有限数一律按 0 处理"""
+    value = data.get(key)
+    if value is None or value == "":
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        return int(number) if math.isfinite(number) else 0
+
+
 def merge_summaries(
     stats_dir: str = "downloaded-stats",
     circuit_break_file: str = "stats/circuit_break_crawlers.txt",
     step_summary_file: str = None,
 ) -> None:
-    # 查找 summary_*.json 文件，优先从 stats_dir 查找，若无则尝试 logs/
+    # 同时收集 stats_dir 与 logs/ 下的摘要；不再因旧目录有文件就忽略新目录。
     summary_files = glob.glob(os.path.join(stats_dir, "summary_*.json"))
-    if not summary_files and os.path.exists("logs"):
-        summary_files = glob.glob(os.path.join("logs", "summary_*.json"))
+    if os.path.isdir("logs"):
+        summary_files += glob.glob(os.path.join("logs", "summary_*.json"))
 
-    summaries: List[Dict[str, Any]] = []
-    circuit_broken: List[str] = []
-
+    # 按 crawler 去重：旧目录/新目录出现同一 crawler 的多份摘要时，只保留
+    # mtime 最新的一份，避免总计翻倍以及旧数据覆盖新数据。
+    by_crawler: Dict[str, Any] = {}
     for sf in summary_files:
         try:
             with open(sf, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                # 容错：若 json 中无 crawler 字段或为空，从文件名中提取
-                if not data.get("crawler"):
-                    basename = os.path.basename(sf)
-                    cname = basename.replace("summary_", "").replace(".json", "")
-                    data["crawler"] = cname
-
-                summaries.append(data)
-                if data.get("circuit_break"):
-                    circuit_broken.append(data.get("crawler", "unknown"))
+            if not isinstance(data, dict):
+                continue
+            cname = data.get("crawler")
+            if not cname:
+                basename = os.path.basename(sf)
+                cname = basename.replace("summary_", "").replace(".json", "")
+            data["crawler"] = cname
+            try:
+                mtime = os.path.getmtime(sf)
+            except OSError:
+                mtime = 0
+            prev = by_crawler.get(cname)
+            if prev is None or mtime > prev[0]:
+                by_crawler[cname] = (mtime, data)
         except Exception as e:
             print(f"[!] 读取摘要文件 {sf} 失败: {e}", file=sys.stderr)
+
+    summaries: List[Dict[str, Any]] = [entry[1] for entry in by_crawler.values()]
 
     # 按照标准爬虫顺序排序
     def get_sort_key(item: Dict[str, Any]) -> int:
@@ -76,20 +99,25 @@ def merge_summaries(
 
     summaries.sort(key=get_sort_key)
 
-    # 确保输出目录存在
-    os.makedirs(os.path.dirname(circuit_break_file) or ".", exist_ok=True)
-    with open(circuit_break_file, "w", encoding="utf-8") as f:
-        f.write(",".join(circuit_broken))
-
     # 生成 Markdown 汇总表格
     if not step_summary_file:
         step_summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
 
     if summaries:
-        tot_ins = sum(s.get("total_inserted", 0) for s in summaries)
-        tot_skp = sum(s.get("total_skipped", 0) for s in summaries)
-        tot_pgs = sum(s.get("total_crawled_pages", 0) for s in summaries)
-        tot_fpgs = sum(s.get("total_failed_pages", 0) for s in summaries)
+        # 仅当确实读到摘要时才刷新熔断文件；摘要缺失或全部损坏时保留旧状态，
+        # 避免无条件写空导致上一次的熔断记录被抹掉。
+        circuit_broken = sorted({
+            (s.get("crawler") or "unknown")
+            for s in summaries if s.get("circuit_break")
+        })
+        os.makedirs(os.path.dirname(circuit_break_file) or ".", exist_ok=True)
+        with open(circuit_break_file, "w", encoding="utf-8") as f:
+            f.write(",".join(circuit_broken))
+
+        tot_ins = sum(_num(s, "total_inserted") for s in summaries)
+        tot_skp = sum(_num(s, "total_skipped") for s in summaries)
+        tot_pgs = sum(_num(s, "total_crawled_pages") for s in summaries)
+        tot_fpgs = sum(_num(s, "total_failed_pages") for s in summaries)
 
         md_lines = [
             "## 🚀 爬虫任务运行汇总\n",
@@ -107,10 +135,13 @@ def merge_summaries(
                 status = "🔴 **已熔断**"
                 reason = s.get("circuit_break_reason") or "网络超时或连续失败熔断"
                 rsn = f"⚠️ {reason}"
+            elif status_str == "site_unavailable" or s.get("site_unavailable"):
+                status = "🔴 **站点不可用**"
+                rsn = "⚠️ 站点当前不可达（5xx/健康检查失败），本次跳过抓取，待站点恢复后自动重试"
             elif status_str == "failed":
                 status = "🔴 **失败**"
                 failed_total = (
-                    s.get("total_failed_pages", 0) + s.get("total_failed_items", 0)
+                    _num(s, "total_failed_pages") + _num(s, "total_failed_items")
                 )
                 rsn = f"⚠️ 零入库且存在 {failed_total} 个失败/空页或失败详情"
             elif failed_cats or status_str == "partial_success":
@@ -130,11 +161,11 @@ def merge_summaries(
                 rsn = "正常完成"
 
             cname = s.get("crawler", "")
-            ins = s.get("total_inserted", 0)
-            skp = s.get("total_skipped", 0)
-            pgs = s.get("total_crawled_pages", 0)
-            fpgs = s.get("total_failed_pages", 0)
-            dur = s.get("duration", "-")
+            ins = _num(s, "total_inserted")
+            skp = _num(s, "total_skipped")
+            pgs = _num(s, "total_crawled_pages")
+            fpgs = _num(s, "total_failed_pages")
+            dur = s.get("duration") or "-"
             md_lines.append(f"| `{cname}` | {status} | {ins} | {skp} | {pgs} | {fpgs} | {dur} | {rsn} |")
 
         if len(summaries) > 1:

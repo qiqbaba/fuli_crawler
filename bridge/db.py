@@ -17,7 +17,7 @@ import time
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
-from config import PROJECT_ROOT, PDF_BASE_DIR, get_db_path
+from config import PROJECT_ROOT, get_db_path, get_pdf_base_dir
 
 SORT_CLAUSES: Dict[str, str] = {
     "最新入库 (ID)": "r.id DESC",
@@ -87,15 +87,20 @@ _ORPHAN_COUNT_STATE: Dict[str, Any] = {"value": 0, "ts": 0.0, "running": False}
 def _set_orphan_count(value: int, generation: Optional[int] = None) -> None:
     """记录最近一次孤儿扫描结果，供顶栏统计直接复用。
 
-    generation 非空时在锁内与当前 _SCAN_GENERATION 比较，仅一致才写入：
+    generation 非空时先在 _SCAN_GEN_LOCK 内与当前 _SCAN_GENERATION 比较，
+    仅一致才写入：
     扫描期间若发生 invalidate_scans()（代次自增），旧扫描结果已过期，
     不得覆盖新状态并为缓存续命。
+
+    两把锁绝不嵌套：invalidate_scans 按 _SCAN_GEN_LOCK -> _ORPHAN_COUNT_LOCK
+    加锁，这里先比较代次并释放 _SCAN_GEN_LOCK，再单独获取 _ORPHAN_COUNT_LOCK
+    写入，避免反向锁序造成死锁（H6）。
     """
+    if generation is not None:
+        with _SCAN_GEN_LOCK:
+            if generation != _SCAN_GENERATION:
+                return
     with _ORPHAN_COUNT_LOCK:
-        if generation is not None:
-            with _SCAN_GEN_LOCK:
-                if generation != _SCAN_GENERATION:
-                    return
         _ORPHAN_COUNT_STATE["value"] = int(value)
         _ORPHAN_COUNT_STATE["ts"] = time.monotonic()
 
@@ -150,10 +155,13 @@ def _is_allowed_pdf_path(path: str) -> bool:
     """只允许删除 PDF 根目录内的 .pdf 文件，防止 API 删除任意本地文件。"""
     if not path or not path.lower().endswith(".pdf"):
         return False
-    real_path = os.path.realpath(path)
+    # Windows 路径大小写不敏感，realpath 之后还要 normcase 再比较，
+    # 否则大小写不一致的合法路径会被误判为不在允许目录内。
+    real_path = os.path.normcase(os.path.realpath(path))
+    pdf_base_dir = get_pdf_base_dir()
     roots = {
-        os.path.realpath(PDF_BASE_DIR),
-        os.path.realpath(os.path.join(PROJECT_ROOT, "pdf")),
+        os.path.normcase(os.path.realpath(pdf_base_dir)),
+        os.path.normcase(os.path.realpath(os.path.join(PROJECT_ROOT, "pdf"))),
     }
     for root in roots:
         try:
@@ -164,30 +172,67 @@ def _is_allowed_pdf_path(path: str) -> bool:
     return False
 
 
-@functools.lru_cache(maxsize=8192)
-def resolve_pdf_path(raw_path: str) -> str:
-    """按 viewer.py 的历史路径规则解析出本地 PDF 真实路径。"""
+def _resolve_pdf_path_uncached(raw_path: str) -> Tuple[str, float]:
+    """真实解析一次候选路径，返回 (绝对路径或空串, 命中文件的 mtime 或 0)。"""
     if not raw_path or not isinstance(raw_path, str):
-        return ""
+        return "", 0.0
     if os.path.isabs(raw_path) and os.path.isfile(raw_path):
-        return os.path.abspath(raw_path)
+        abs_path = os.path.abspath(raw_path)
+        try:
+            return abs_path, os.path.getmtime(abs_path)
+        except OSError:
+            return abs_path, 0.0
 
+    pdf_base_dir = get_pdf_base_dir()
     clean_rel = raw_path.replace("\\", "/").lstrip("/")
     stripped = clean_rel[4:] if clean_rel.startswith("pdf/") else None
     candidates = [
-        os.path.join(PDF_BASE_DIR, stripped or clean_rel),
+        os.path.join(pdf_base_dir, stripped or clean_rel),
         os.path.join(PROJECT_ROOT, clean_rel),
-        os.path.join(PDF_BASE_DIR, clean_rel),
+        os.path.join(pdf_base_dir, clean_rel),
         os.path.join(PROJECT_ROOT, "pdf", clean_rel),
     ]
     if stripped is not None:
-        candidates.append(os.path.join(PDF_BASE_DIR, stripped))
+        candidates.append(os.path.join(pdf_base_dir, stripped))
 
     for path in candidates:
         abs_p = os.path.abspath(path)
         if os.path.isfile(abs_p):
-            return abs_p
-    return ""
+            try:
+                return abs_p, os.path.getmtime(abs_p)
+            except OSError:
+                return abs_p, 0.0
+    return "", 0.0
+
+
+@functools.lru_cache(maxsize=8192)
+def _resolve_pdf_path_cached(raw_path: str) -> Tuple[str, float]:
+    """缓存解析结果及 mtime；命中与否都由 resolve_pdf_path 每次 stat 复核。"""
+    return _resolve_pdf_path_uncached(raw_path)
+
+
+def resolve_pdf_path(raw_path: str) -> str:
+    """按 viewer.py 的历史路径规则解析出本地 PDF 真实路径。
+
+    缓存值携带 (path, mtime)，每次调用先快速 stat 复核：首次 miss 后外部补齐
+    PDF、或文件被移走时，都会重新解析并刷新缓存，不再无限期停留旧结果（M23）。
+    """
+    if not raw_path or not isinstance(raw_path, str):
+        return ""
+    cached_path, cached_mtime = _resolve_pdf_path_cached(raw_path)
+    if cached_path:
+        try:
+            if os.path.isfile(cached_path) and os.path.getmtime(cached_path) == cached_mtime:
+                return cached_path
+        except OSError:
+            pass
+    # 缓存 miss（空串）或命中文件状态变化：实时重扫一次候选路径
+    fresh_path, fresh_mtime = _resolve_pdf_path_uncached(raw_path)
+    if (fresh_path, fresh_mtime) != (cached_path, cached_mtime):
+        # lru_cache 不支持单键更新；清空后重新缓存该键的最新值
+        _resolve_pdf_path_cached.cache_clear()
+        _resolve_pdf_path_cached(raw_path)
+    return fresh_path
 
 
 def invalidate_scans() -> None:
@@ -196,7 +241,7 @@ def invalidate_scans() -> None:
     with _SCAN_GEN_LOCK:
         _SCAN_GENERATION += 1
         _ID_SCAN_CACHE.clear()
-    resolve_pdf_path.cache_clear()
+    _resolve_pdf_path_cached.cache_clear()
     with _ORPHAN_COUNT_LOCK:
         _ORPHAN_COUNT_STATE["ts"] = 0.0
 
@@ -230,12 +275,13 @@ def _pdf_candidate_paths(raw_path: str) -> List[str]:
     if os.path.isabs(raw_path):
         return [os.path.abspath(raw_path)]
 
+    pdf_base_dir = get_pdf_base_dir()
     clean_rel = raw_path.replace("\\", "/").lstrip("/")
     stripped = clean_rel[4:] if clean_rel.startswith("pdf/") else None
     candidates: List[str] = []
     if stripped:
-        candidates.append(os.path.join(PDF_BASE_DIR, stripped))
-    candidates.append(os.path.join(PDF_BASE_DIR, clean_rel))
+        candidates.append(os.path.join(pdf_base_dir, stripped))
+    candidates.append(os.path.join(pdf_base_dir, clean_rel))
     candidates.append(os.path.join(PROJECT_ROOT, clean_rel))
     candidates.append(os.path.join(PROJECT_ROOT, "pdf", clean_rel))
     if stripped:
@@ -250,7 +296,7 @@ def _disk_pdf_sizes() -> Dict[str, int]:
     先扫一遍目录再查内存索引，可把首次筛选的请求耗时降一个数量级。
     """
     sizes: Dict[str, int] = {}
-    roots = [PDF_BASE_DIR, os.path.join(PROJECT_ROOT, "pdf")]
+    roots = [get_pdf_base_dir(), os.path.join(PROJECT_ROOT, "pdf")]
     seen_roots = set()
     for root in roots:
         if not root:
@@ -264,7 +310,7 @@ def _disk_pdf_sizes() -> Dict[str, int]:
             continue
         seen_roots.add(real_root)
         # 用 abspath（而不是 realpath）作为遍历根，保证索引键与候选路径的 abspath 写法一致；
-        # 否则 PDF_BASE_DIR 是 junction/符号链接时会出现全量误判 missing。
+        # 否则 get_pdf_base_dir() 返回的外置目录是 junction/符号链接时会出现全量误判 missing。
         for dirpath, _dirs, filenames in os.walk(abs_root):
             for name in filenames:
                 if not name.lower().endswith(".pdf"):
@@ -352,6 +398,19 @@ def _noisy_link_ids() -> List[int]:
     return _cached_scan("noisy", produce)
 
 
+def _orphan_rel_key(path: str) -> str:
+    """把数据库/磁盘路径规范为不带盘符的相对键，并剥离历史 pdf/ 前缀。"""
+    clean = str(path or "").replace("\\", "/").lstrip("/")
+    if clean.startswith("pdf/"):
+        clean = clean[4:]
+    return clean.lower()
+
+
+def _orphan_abs_key(path: str) -> str:
+    """把绝对路径规范为跨平台可比较的键。"""
+    return os.path.normcase(os.path.abspath(path)).replace("\\", "/").lower()
+
+
 def _orphan_records() -> List[Dict[str, Any]]:
     """扫描磁盘上存在但数据库未登记的孤儿 PDF，生成 ORPHAN-n 虚拟记录。"""
 
@@ -360,11 +419,11 @@ def _orphan_records() -> List[Dict[str, Any]]:
         # 本次结果已过期，结束时不得写回计数缓存（避免为过期值续命）。
         with _SCAN_GEN_LOCK:
             generation = _SCAN_GENERATION
-        # PDF 可能位于 config.PDF_BASE_DIR（外置盘）或项目内 pdf/ 历史目录，
+        # PDF 可能位于 get_pdf_base_dir()（外置盘）或项目内 pdf/ 历史目录，
         # 与 _disk_pdf_sizes/resolve_pdf_path 的候选范围保持一致。
         scan_roots: List[str] = []
         seen_roots = set()
-        for raw_root in (PDF_BASE_DIR, os.path.join(PROJECT_ROOT, "pdf")):
+        for raw_root in (get_pdf_base_dir(), os.path.join(PROJECT_ROOT, "pdf")):
             if not raw_root:
                 continue
             abs_root = os.path.abspath(raw_root)
@@ -381,25 +440,45 @@ def _orphan_records() -> List[Dict[str, Any]]:
             return []
         from utils.pdf_utils import parse_filename
 
-        # 与 main.py 的 CRAWLER_REGISTRY 对齐；较长的来源名在前，避免
+        # 与 main.py 的 crawler_registry 对齐；较长的来源名在前，避免
         # jingpin_toupai 被 jingpin 之类的短前缀误判。
         known_sources = [
             "mianfei_guochan", "jingpin_toupai", "datang", "dashen",
             "jingpin", "tanhua", "taose", "madou", "seju", "u3c3", "gcbt",
         ]
-        db_paths = set()
+        # H12 修复：数据库里的绝对路径与磁盘扫描结果必须使用同一组规范键比较，
+        # 同时保留相对键、绝对路径键和「相对当前扫描根」键，消除假孤儿。
+        db_keys = set()
         if os.path.exists(get_db_path()):
             with connect() as conn:
                 for row in conn.execute(
                     "SELECT pdf_path FROM resources WHERE pdf_path IS NOT NULL AND pdf_path != ''"
                 ):
-                    clean = str(row["pdf_path"]).replace("\\", "/").lstrip("/")
-                    if clean.startswith("pdf/"):
-                        clean = clean[4:]
+                    raw = str(row["pdf_path"] or "")
+                    rel_key = _orphan_rel_key(raw)
+                    if rel_key:
+                        db_keys.add(rel_key)
+                        db_keys.add(f"pdf/{rel_key}")
+                    if os.path.isabs(raw):
+                        db_keys.add(_orphan_abs_key(raw))
+                        for scan_root in scan_roots:
+                            try:
+                                root_rel = os.path.relpath(raw, scan_root)
+                            except ValueError:
+                                continue
+                            root_rel = root_rel.replace("\\", "/").lower()
+                            if root_rel.startswith("../") or os.path.isabs(root_rel):
+                                continue
+                            db_keys.add(root_rel)
+                            db_keys.add(f"pdf/{root_rel}")
+                    else:
+                        for scan_root in scan_roots:
+                            db_keys.add(_orphan_abs_key(os.path.join(scan_root, raw.replace("\\", "/").lstrip("/"))))
+                            if rel_key:
+                                db_keys.add(_orphan_abs_key(os.path.join(scan_root, rel_key)))
                     # N4 修复：只用带目录的相对路径做匹配。原实现还加入纯文件名
                     # （os.path.basename），导致磁盘上任意目录的同名 PDF 都被误判
                     # 为已入库，跨扫描根的同名孤儿被漏报。
-                    db_paths.add(clean.lower())
 
         records: List[Dict[str, Any]] = []
         index = 1
@@ -410,8 +489,9 @@ def _orphan_records() -> List[Dict[str, Any]]:
                         continue
                     full_path = os.path.join(root, name)
                     rel = os.path.relpath(full_path, scan_root).replace("\\", "/").lower()
+                    abs_key = _orphan_abs_key(full_path)
                     # N4 修复：仅按相对路径精确匹配，不再用纯文件名兜底匹配
-                    if rel in db_paths:
+                    if rel in db_keys or abs_key in db_keys:
                         continue
                     try:
                         size = os.path.getsize(full_path)
@@ -473,16 +553,22 @@ def _build_filters(
     join = ""
     dup_field = ""
 
-    kw = "" if exclude == "keyword" else keyword.strip()
+    # 不再 strip()：转义修复后关键词按字面量精确匹配，首尾空格是用户输入的
+    # 一部分，裁掉会让 " foo " 之类的查询偏离语义。
+    kw = "" if exclude == "keyword" else keyword
     src = "全部" if exclude == "source" else source
     cat = "全部" if exclude == "category" else category
     pdf = "全部" if exclude == "pdf_filter" else pdf_filter
     fix = "全部" if exclude == "fix_filter" else fix_filter
 
     if kw:
-        like = f"%{kw}%"
+        # 先转义反斜杠本身，再转义 % 与 _，避免关键词被当作 LIKE 通配符
+        # （例如 "%"/"_" 会命中全库）；SQL 侧统一用 ESCAPE '\' 声明转义符。
+        escaped = kw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like = f"%{escaped}%"
         conditions.append(
-            "(r.title LIKE ? OR r.url LIKE ? OR r.resource_link LIKE ? OR r.pikpak_link LIKE ?)"
+            "(r.title LIKE ? ESCAPE '\\' OR r.url LIKE ? ESCAPE '\\' "
+            "OR r.resource_link LIKE ? ESCAPE '\\' OR r.pikpak_link LIKE ? ESCAPE '\\')"
         )
         params.extend([like, like, like, like])
 
@@ -618,9 +704,14 @@ def _orphan_count() -> int:
         if fresh or _ORPHAN_COUNT_STATE["running"]:
             return value
         _ORPHAN_COUNT_STATE["running"] = True
-    threading.Thread(
-        target=_refresh_orphan_count, name="orphan-count-refresh", daemon=True
-    ).start()
+    try:
+        threading.Thread(
+            target=_refresh_orphan_count, name="orphan-count-refresh", daemon=True
+        ).start()
+    except Exception:
+        # 线程启动失败时恢复标志，否则 running 永久为 True，孤儿数再不刷新（M25）
+        with _ORPHAN_COUNT_LOCK:
+            _ORPHAN_COUNT_STATE["running"] = False
     return value
 
 
@@ -629,7 +720,7 @@ def get_stats() -> Dict[str, Any]:
     if not os.path.exists(db_path):
         return {
             "total": 0, "has_pdf_record": 0, "sources": [], "categories": [],
-            "db_path": db_path, "db_size_mb": 0.0, "pdf_dir": PDF_BASE_DIR,
+            "db_path": db_path, "db_size_mb": 0.0, "pdf_dir": get_pdf_base_dir(),
             "orphan_count": 0,
         }
     with connect() as conn:
@@ -650,7 +741,7 @@ def get_stats() -> Dict[str, Any]:
         "categories": sorted(categories),
         "db_path": db_path,
         "db_size_mb": round(os.path.getsize(db_path) / (1024 * 1024), 2),
-        "pdf_dir": PDF_BASE_DIR,
+        "pdf_dir": get_pdf_base_dir(),
         "orphan_count": _orphan_count(),
     }
 
@@ -951,7 +1042,7 @@ def _path_variants(raw_pdf_path: str, abs_path: str = "") -> List[str]:
         # 同一文件可能同时存在「绝对路径」与「pdf/年份/文件名.pdf」两种写法，
         # 必须都纳入比对，否则会低估共享引用数并在删除时误删文件。
         try:
-            rel_base = os.path.relpath(abs_path, PDF_BASE_DIR).replace("\\", "/")
+            rel_base = os.path.relpath(abs_path, get_pdf_base_dir()).replace("\\", "/")
             if not rel_base.startswith("../"):
                 add(rel_base)
                 add(f"pdf/{rel_base}")

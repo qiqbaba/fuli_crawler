@@ -106,6 +106,32 @@ class ProxyFetcher:
             获取到的代理元信息列表，格式例如:
             [{"protocol": "http", "address": "ip:port", "source": "..."}]
         """
+        # asyncio.run 内部要求当前线程没有正在运行的事件循环。若 fetch_all
+        # 被异步爬虫线程（已有 loop）调用，直接 asyncio.run 会抛
+        # "asyncio.run() cannot be called from a running event loop"。
+        # 与 ProxyVerifier 保持一致：检测在异步上下文中时，把新 loop 放到
+        # 独立线程里执行，避免事件循环冲突。
+        try:
+            asyncio.get_running_loop()
+            in_async_context = True
+        except RuntimeError:
+            in_async_context = False
+
+        if in_async_context:
+            import concurrent.futures
+
+            def _run_in_new_loop():
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                try:
+                    return loop.run_until_complete(self._fetch_all_async())
+                finally:
+                    loop.close()
+                    asyncio.set_event_loop(None)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                return executor.submit(_run_in_new_loop).result()
+
         return asyncio.run(self._fetch_all_async())
 
     async def _fetch_all_async(self) -> List[Dict[str, str]]:
@@ -115,12 +141,41 @@ class ProxyFetcher:
         logger.info("开始从 %s 个源异步并发获取代理IP...", len(self.sources))
         all_proxies = {}
 
-        # 使用较长的超时，避免连接池导致"Session is closed"
+        # M6 修复：aiohttp 的 proxy= 参数仅支持 HTTP 代理。若环境变量配置的是
+        # socks5:// 代理，原实现每个请求都抛错被静默降级为 warning，fetch_all
+        # 最终返回空列表且难以定位根因。socks 协议改用 aiohttp_socks.ProxyConnector
+        # 作为 session 默认 connector，请求侧不再传 proxy 参数。
         timeout = aiohttp.ClientTimeout(total=45)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        session_kwargs = {"timeout": timeout}
+        # M21：socks 连接器标志改为本次调用的局部变量，不再写实例字段，
+        # 避免同一 ProxyFetcher 实例被并发 fetch_all 调用时互相改写，
+        # 导致请求走错代理或直连。局部变量随协程传递，天然隔离。
+        use_connector_proxy = False
+        use_direct_fetch = False
+        if self.fetch_proxy and self.fetch_proxy.lower().startswith(("socks4://", "socks5://")):
+            try:
+                from aiohttp_socks import ProxyConnector
+                session_kwargs["connector"] = ProxyConnector.from_url(
+                    self.fetch_proxy, rdns=True
+                )
+                use_connector_proxy = True
+                use_direct_fetch = False
+                logger.info("抓取源使用 SOCKS 代理连接器: %s", self.fetch_proxy)
+            except Exception as ex:
+                use_connector_proxy = False
+                use_direct_fetch = True
+                logger.warning("SOCKS 代理连接器创建失败，将直连抓取源: %s", ex)
+        else:
+            # HTTP(S) 代理走请求侧 proxy 参数；未配置抓取代理则直连。
+            use_direct_fetch = not bool(self.fetch_proxy)
+
+        async with aiohttp.ClientSession(**session_kwargs) as session:
             source_names = list(self.sources.keys())
             tasks = [
-                self._fetch_from_source_async(session, name, self.sources[name])
+                self._fetch_from_source_async(
+                    session, name, self.sources[name],
+                    use_connector_proxy, use_direct_fetch, self.fetch_proxy
+                )
                 for name in source_names
             ]
             
@@ -140,7 +195,11 @@ class ProxyFetcher:
         logger.info("共获取到 %s 个唯一代理", len(all_proxies))
         return list(all_proxies.values())
 
-    async def _fetch_from_source_async(self, session: aiohttp.ClientSession, source_name: str, url: str) -> List[Dict[str, str]]:
+    async def _fetch_from_source_async(
+        self, session: aiohttp.ClientSession, source_name: str, url: str,
+        use_connector_proxy: bool = False, use_direct_fetch: bool = False,
+        fetch_proxy: str = None
+    ) -> List[Dict[str, str]]:
         """从单个源异步获取代理列表"""
         proxies = []
         try:
@@ -149,7 +208,12 @@ class ProxyFetcher:
             }
             # 使用独立的请求超时，避免单个慢源拖垮整个 session
             request_timeout = aiohttp.ClientTimeout(total=25)
-            async with session.get(url, headers=headers, proxy=self.fetch_proxy, timeout=request_timeout, ssl=False) as response:
+            # M6：socks 连接器已在 session 层配置，请求侧不能再传 proxy；
+            # 连接器创建失败时也必须置空，否则 aiohttp 会拒绝 socks:// proxy 参数。
+            req_proxy = None if (use_connector_proxy or use_direct_fetch) else fetch_proxy
+            # M30 修复：恢复 aiohttp 默认的 TLS 证书校验，避免第三方源被劫持后
+            # 返回被污染的代理 IP；项目未配置源白名单例外，故统一走默认校验。
+            async with session.get(url, headers=headers, proxy=req_proxy, timeout=request_timeout) as response:
                 if response.status != 200:
                     return []
                 raw_bytes = await response.read()
@@ -172,9 +236,9 @@ class ProxyFetcher:
                 default_protocol = "socks5"
             elif "socks4" in source_name.lower():
                 default_protocol = "socks4"
-            elif "https" in source_name.lower():
-                default_protocol = "https"
             else:
+                # M4 修复：无协议头的 ip:port 统一标 http；仅当行内显式带
+                # https:// 前缀时，下面的 :// 解析分支才会保留 https。
                 default_protocol = "http"
 
             # 解析代理列表，支持纯文本、CSV、含国家名或带协议头的格式

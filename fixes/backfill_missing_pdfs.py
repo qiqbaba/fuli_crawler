@@ -17,6 +17,7 @@ import os
 import sys
 import time
 import random
+import re
 import argparse
 import threading
 from datetime import datetime
@@ -40,15 +41,59 @@ logger = get_logger("backfill_missing_pdfs")
 # 针对各站点的定制化 PDF 渲染配置
 CONFIG_MAP = build_pdf_config_map()
 
+_R2_KEY_PATTERN = re.compile(r"^pdf/20\d{2}/[^\\/]+\.pdf$", re.IGNORECASE)
+
+
+def _positive_int(value: str) -> int:
+    """argparse 类型校验：并发线程数必须是正整数。"""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(f"必须是正整数: {value!r}")
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError(f"必须是正整数: {value!r}")
+    return parsed
+
+
+class _RecordingR2Uploader:
+    """记录 upload_pdf 实际成功返回的 R2 key，区分 R2 成功与本地回退路径。"""
+
+    def __init__(self, uploader):
+        self._uploader = uploader
+        self._lock = threading.Lock()
+        self._successful_keys = set()
+
+    def upload_pdf(self, local_path: str, remote_key: str) -> str:
+        result = self._uploader.upload_pdf(local_path, remote_key)
+        if result:
+            with self._lock:
+                self._successful_keys.add(str(result))
+        return result
+
+    def consume(self, key: str) -> bool:
+        if not isinstance(key, str) or not _R2_KEY_PATTERN.match(key):
+            return False
+        with self._lock:
+            if key not in self._successful_keys:
+                return False
+            self._successful_keys.remove(key)
+            return True
+
+    def __getattr__(self, name):
+        return getattr(self._uploader, name)
+
 
 class PDFBackfiller:
     def __init__(self, db_manager: SupabaseDBManager, r2_uploader, max_workers: int = 4, delay: float = 0.5, max_pdf_retries: int = 3):
         self.db = db_manager
         self.r2_uploader = r2_uploader
+        # PDFGenerator 上传失败时会返回本地回退路径，必须记录 upload_pdf 的真实成功返回值，
+        # 写回数据库前只接受本批次确实由 R2 上传接口返回过的对象键。
+        self._r2_upload_sink = _RecordingR2Uploader(r2_uploader) if r2_uploader else None
         self.max_workers = max_workers
         self.delay = delay
         self.max_pdf_retries = max(1, max_pdf_retries)
-        self.pdf_generator = PDFGenerator(r2_uploader=self.r2_uploader)
+        self.pdf_generator = PDFGenerator(r2_uploader=self._r2_upload_sink)
 
         self.lock = threading.Lock()
         self.total = 0
@@ -132,8 +177,8 @@ class PDFBackfiller:
                 # 切换直连前务必销毁旧的代理浏览器
                 try:
                     browser_factory.destroy_thread_resources()
-                except Exception:
-                    pass
+                except Exception as clean_err:
+                    logger.warning("[PDF-SAVE] 切换直连前清理线程浏览器异常: %s", clean_err)
 
             context = None
             try:
@@ -177,8 +222,8 @@ class PDFBackfiller:
                                     proxy_url = mgr._thread_proxy_map.get(tid)
                                 if proxy_url:
                                     mgr.report_failure(proxy_url, source=source)
-                    except Exception:
-                        pass
+                    except Exception as report_err:
+                        logger.debug("[PDF-SAVE] 代理失败上报异常: %s", report_err, exc_info=True)
 
                     # 彻底销毁当前线程浏览器，确保下次循环创建新浏览器并绑定新代理
                     try:
@@ -191,8 +236,8 @@ class PDFBackfiller:
         # 全部重试均失败后，清理当前线程资源，确保不污染后续记录
         try:
             browser_factory.destroy_thread_resources()
-        except Exception:
-            pass
+        except Exception as clean_err:
+            logger.warning("[PDF-SAVE] 全部重试失败后清理线程浏览器异常: %s", clean_err)
 
         logger.error("[PDF-SAVE]   ❌❌ 《%s》 彻底失败 (共%d次均失败): %s", short_title, max_retries, last_error)
         return None
@@ -208,13 +253,12 @@ class PDFBackfiller:
             rec_id = record.get('id')
             title = record.get('title') or 'untitled'
             url = record.get('url') or ''
-            # 提取规范的 YYYY-MM-DD 发布日期
-            import re
+            # 提取规范的 YYYY-MM-DD 发布日期；禁止用 \b，避免 ISO 时间戳中的 T 边界导致误匹配
             raw_time = record.get('publish_time') or ''
             if not raw_time or 'unknown' in str(raw_time).lower():
                 raw_time = record.get('created_at') or ''
 
-            m_date = re.search(r'\b(20\d{2}-\d{2}-\d{2})\b', str(raw_time))
+            m_date = re.search(r'(?<!\d)(20\d{2}-\d{2}-\d{2})(?!\d)', str(raw_time))
             if m_date:
                 publish_date = m_date.group(1)
             else:
@@ -228,17 +272,33 @@ class PDFBackfiller:
                     self.failed += 1
                 return False
 
+            if not self._r2_upload_sink:
+                logger.error("[-] 未配置 R2 上传器，禁止把本地路径写回云端 pdf_path ID=%s", rec_id)
+                with self.lock:
+                    self.processed += 1
+                    self.failed += 1
+                return False
+
             # dict.get 的默认值会被急切求值，导致每条记录都无谓构造一次 PDFRenderConfig
             config_item = CONFIG_MAP.get(source) or PDFRenderConfig()
             success = False
 
-            r2_path = self._generate_pdf_with_retry(
+            generated_path = self._generate_pdf_with_retry(
                 url=url,
                 publish_date=publish_date,
                 title=title,
                 source=source,
                 config_item=config_item
             )
+
+            # PDFGenerator 在 R2 上传失败时也会返回本地回退路径，必须只写回本批次
+            # upload_pdf 真实成功返回过的 R2 对象键，避免云端死链。
+            r2_path = None
+            if generated_path:
+                if self._r2_upload_sink.consume(generated_path):
+                    r2_path = generated_path
+                else:
+                    logger.warning("[-] PDF 生成返回非 R2 上传键，拒绝写回 ID=%s: %s", rec_id, generated_path)
 
             if r2_path:
                 # 更新 Supabase 记录中的 pdf_path (带重试)
@@ -247,10 +307,16 @@ class PDFBackfiller:
                         update_resp = self.db.client.table('resources').update({'pdf_path': r2_path}).eq('id', rec_id).execute()
                         # PostgREST 的 count 只有显式请求时才填充，默认恒为 None；
                         # 旧判断 `count is None` 会把 0 行更新（id 不存在 / RLS 拒绝）也当成成功。
-                        if update_resp.data:
+                        response_data = getattr(update_resp, 'data', None) or []
+                        reported_count = getattr(update_resp, 'count', None)
+                        try:
+                            reported_count = int(reported_count) if reported_count is not None else 0
+                        except (TypeError, ValueError):
+                            reported_count = 0
+                        if len(response_data) > 0 or reported_count > 0:
                             success = True
                         else:
-                            logger.warning("[-] 更新 Supabase 未命中任何记录 ID=%s（PDF 已上传但未关联）", rec_id)
+                            logger.warning("[-] 更新 Supabase 命中 0 行 ID=%s（PDF 已上传但未关联）", rec_id)
                         break
                     except Exception as upd_err:
                         if attempt < 2:
@@ -306,7 +372,11 @@ class PDFBackfiller:
                 try:
                     future.result()
                 except Exception as e:
-                    logger.error("[-] 线程池任务未捕获异常: %s", e)
+                    # Future 中逃逸的异常此前只记日志不计数，会导致汇总失败数偏小。
+                    logger.error("[-] 线程池任务未捕获异常: %s", e, exc_info=True)
+                    with self.lock:
+                        self.processed += 1
+                        self.failed += 1
 
         # 兜底清理主线程资源
         try:
@@ -328,9 +398,9 @@ def main():
     setup_console_utf8()
     parser = argparse.ArgumentParser(description="Supabase 缺失 PDF 批量生成与 R2 归档补全工具")
     parser.add_argument("--batch-size", type=int, default=1000, help="单次处理的最大记录数 (默认 1000, 0 表示全部)")
-    parser.add_argument("--workers", type=int, default=4, help="并发线程数 (默认 4)")
+    parser.add_argument("--workers", type=_positive_int, default=4, help="并发线程数 (默认 4，必须为正整数)")
     parser.add_argument("--source", type=str, default="all", help="指定补全来源，如 u3c3 / dashen / all")
-    parser.add_argument("--start-date", type=str, default="2026-09-12", help="检索起始日期 (YYYY-MM-DD)")
+    parser.add_argument("--start-date", type=str, default="", help="检索起始日期 (YYYY-MM-DD，默认不限制)")
     parser.add_argument("--delay", type=float, default=0.2, help="单任务间隔延时 (秒)")
     parser.add_argument("--dry-run", action="store_true", help="仅检索并显示待补全记录，不实际生成与上传")
     parser.add_argument("--proxy-start-threshold", type=int, default=250, help="代理池提前启动阈值 (默认 250)")
@@ -344,54 +414,62 @@ def main():
     if config.SUPABASE_URL and config.SUPABASE_KEY:
         config.set_run_mode('cloud')
 
-    if args.no_proxy:
-        from config import set_runtime_proxy
-        set_runtime_proxy(proxy_url=None, disable_proxy=True)
-        logger.info("[*] 网络代理: 已显式禁用代理 (直连模式)")
-    elif config.get_crawler_proxy():
-        logger.info("[*] 网络代理: 使用固定代理 %s", config.get_crawler_proxy())
-    elif config.is_proxy_manager_enabled():
-        logger.info("[*] 网络代理: 已启用自动代理池管理器")
-        from utils.proxy_manager import get_proxy_manager
-        manager = get_proxy_manager()
-        if manager:
-            force_refresh = os.environ.get('REFRESH_PROXY', 'false').lower() == 'true' or args.refresh_proxy
-            start_threshold = int(os.environ.get('PROXY_START_THRESHOLD', str(args.proxy_start_threshold)))
-            target_count = int(os.environ.get('PROXY_TARGET_COUNT', '1000'))
-
-            if force_refresh or len(manager._working_proxies) < start_threshold:
-                logger.info(
-                    "[*] 正在准备代理池 (强制刷新=%s, 启动阈值=%d, 目标数量=%d)...",
-                    force_refresh, start_threshold, target_count
-                )
-                if force_refresh or len(manager._proxies) < 500:
-                    manager.fetch_proxies(force=force_refresh)
-                
-                manager.verify_proxies(
-                    force=force_refresh,
-                    target_count=target_count,
-                    start_threshold=start_threshold,
-                    post_start_workers=config.get_proxy_verify_post_start_workers(),
-                    max_workers=config.get_proxy_verify_workers(),
-                    source=args.source if args.source != 'all' else None
-                )
-            stats = manager.get_stats()
-            logger.info(
-                "[*] 代理池就绪: 可用 %d 个 (总计 %d 个)，爬虫任务开始，后台验证继续运行...",
-                stats['working'], stats['total']
-            )
-    else:
-        logger.info("[*] 网络代理: 未启用代理 (直连模式)")
-
     if not config.SUPABASE_URL or not config.SUPABASE_KEY:
         logger.error("[-] 错误: 未配置 SUPABASE_URL 或 SUPABASE_KEY 环境变量")
         sys.exit(1)
 
-    db = SupabaseDBManager(config.SUPABASE_URL, config.SUPABASE_KEY)
-    r2_uploader = get_r2_uploader()
+    if args.no_proxy:
+        from config import set_runtime_proxy
+        set_runtime_proxy(proxy_url=None, disable_proxy=True)
+        logger.info("[*] 网络代理: 已显式禁用代理 (直连模式)")
 
-    if not r2_uploader and not args.dry_run:
-        logger.warning("[!] 警告: 未配置 R2 环境变量，PDF 将生成在本地临时目录，无法归档至 R2")
+    # Dry-Run 前置：只做 Supabase 预检，绝不初始化代理池/R2，避免任何网络副作用。
+    r2_uploader = None
+    if args.dry_run:
+        logger.info("[*] Dry-Run 预检模式: 跳过代理池与 R2 初始化。")
+    else:
+        # 无 R2 时任何生成成功都会退化为本地相对路径，写回云端必成死链，直接终止。
+        r2_uploader = get_r2_uploader()
+        if not r2_uploader:
+            logger.error("[-] 未配置 R2 环境变量，终止补全以避免把本地路径写回云端 pdf_path；如需仅预检请使用 --dry-run")
+            sys.exit(2)
+
+        if config.get_crawler_proxy():
+            logger.info("[*] 网络代理: 使用固定代理 %s", config.get_crawler_proxy())
+        elif config.is_proxy_manager_enabled():
+            logger.info("[*] 网络代理: 已启用自动代理池管理器")
+            from utils.proxy_manager import get_proxy_manager
+            manager = get_proxy_manager()
+            if manager:
+                force_refresh = os.environ.get('REFRESH_PROXY', 'false').lower() == 'true' or args.refresh_proxy
+                start_threshold = int(os.environ.get('PROXY_START_THRESHOLD', str(args.proxy_start_threshold)))
+                target_count = int(os.environ.get('PROXY_TARGET_COUNT', '1000'))
+
+                if force_refresh or len(manager._working_proxies) < start_threshold:
+                    logger.info(
+                        "[*] 正在准备代理池 (强制刷新=%s, 启动阈值=%d, 目标数量=%d)...",
+                        force_refresh, start_threshold, target_count
+                    )
+                    if force_refresh or len(manager._proxies) < 500:
+                        manager.fetch_proxies(force=force_refresh)
+
+                    manager.verify_proxies(
+                        force=force_refresh,
+                        target_count=target_count,
+                        start_threshold=start_threshold,
+                        post_start_workers=config.get_proxy_verify_post_start_workers(),
+                        max_workers=config.get_proxy_verify_workers(),
+                        source=args.source if args.source != 'all' else None
+                    )
+                stats = manager.get_stats()
+                logger.info(
+                    "[*] 代理池就绪: 可用 %d 个 (总计 %d 个)，爬虫任务开始，后台验证继续运行...",
+                    stats['working'], stats['total']
+                )
+        else:
+            logger.info("[*] 网络代理: 未启用代理 (直连模式)")
+
+    db = SupabaseDBManager(config.SUPABASE_URL, config.SUPABASE_KEY)
 
     backfiller = PDFBackfiller(
         db_manager=db,
@@ -431,8 +509,8 @@ def main():
             mgr = get_proxy_manager()
             if mgr:
                 mgr._save_cache()
-        except Exception:
-            pass
+        except Exception as cache_err:
+            logger.debug("[-] 保存代理池缓存异常: %s", cache_err, exc_info=True)
 
 
 if __name__ == "__main__":

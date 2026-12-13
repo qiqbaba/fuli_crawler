@@ -69,15 +69,19 @@ def to_relative_path(pdf_path):
             return f"pdf/{parts[-2]}/{parts[-1]}" if len(parts) >= 2 else parts[-1]
         if len(parts) >= 2:
             return f"pdf/{'/'.join(parts)}"
-        return parts[0]
+        return f"pdf/{parts[0]}"
 
     # 绝对路径：优先按 PDF 根目录计算，保留真实的年份/子目录层级
     try:
         from config import PDF_BASE_DIR
         base = os.path.abspath(PDF_BASE_DIR)
         rel = os.path.relpath(os.path.abspath(raw), base).replace('\\', '/')
-        if not rel.startswith('../'):
-            return f"pdf/{rel}" if rel != '.' else ""
+        # C2-5：relpath 结果可能恰好是 '..'（raw 为 base 的父目录），
+        # 它同样表示目标在 PDF 根目录之外，不能当成 pdf/.. 返回。
+        if rel != '.' and not (rel == '..' or rel.startswith('../')):
+            return f"pdf/{rel}"
+        if rel == '.':
+            return ""
     except Exception:
         pass
 
@@ -88,13 +92,24 @@ def to_relative_path(pdf_path):
 
 def generate_unique_path(target_dir, base_name):
     """
-    在目标目录下生成一个唯一的文件路径（避免重名覆盖）
+    在目标目录下生成一个唯一的文件路径（避免重名覆盖）。
+
+    用 O_CREAT|O_EXCL 原子抢占文件名：旧实现先 exists() 判断再返回路径，
+    并发调用会拿到同一个路径并互相覆盖（TOCTOU）。
     """
+    if target_dir:
+        os.makedirs(target_dir, exist_ok=True)
     name, ext = os.path.splitext(base_name)
-    target_path = os.path.join(target_dir, base_name)
+    candidate = base_name
     counter = 1
-    while os.path.exists(target_path):
-        new_name = f"{name}_{counter}{ext}"
-        target_path = os.path.join(target_dir, new_name)
-        counter += 1
-    return target_path
+    while True:
+        target_path = os.path.join(target_dir, candidate)
+        try:
+            fd = os.open(target_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            candidate = f"{name}_{counter}{ext}"
+            counter += 1
+            continue
+        else:
+            os.close(fd)
+            return target_path

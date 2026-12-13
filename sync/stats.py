@@ -88,13 +88,16 @@ def query_supabase():
 
     # 1. 获取总记录数（只取 1 行，避免为了 count 把整表数据拉回本地）
     logger.info("[*] 正在查询 Supabase 记录数...")
+    # M20 修复：总记录数查询失败不再 return 中断整段统计。
+    # 后续「来源分组 / 表大小 / PDF 记录数」三项并不依赖该值，应各自独立容错；
+    # resp.count 为 None 时也不能直接参与 : 格式化（f"{None:,}" 抛 TypeError）。
+    total_count = None
     try:
         resp = client.table("resources").select("id", count="exact").limit(1).execute()
         total_count = resp.count
-        logger.info("[+] 总记录数: %s", f"{total_count:,}")
+        logger.info("[+] 总记录数: %s", f"{total_count:,}" if total_count is not None else "未知")
     except Exception as e:
-        logger.error("[-] 查询记录数失败: %s", e)
-        return
+        logger.error("[-] 查询记录数失败（其余统计继续进行）: %s", e)
 
     # 2. 按 source 分组统计（获取所有 source 后在客户端计数）
     logger.info("[*] 正在按来源分组统计...")
@@ -140,17 +143,27 @@ def query_supabase():
     def _try_rpc_table_size(clean_url, key):
         """尝试通过 RPC 方式获取表大小（需要先在 Supabase 中创建 get_table_size 函数）"""
         import requests
-        rpc_resp = requests.post(
-            f"{clean_url}/rest/v1/rpc/get_table_size",
-            headers={
-                "apikey": key,
-                "Authorization": f"Bearer {key}",
-                "Content-Type": "application/json"
-            },
-            timeout=10
-        )
+        # M19 修复：网络层异常（超时/DNS/连接拒绝）必须在 RPC 内部就地吞掉
+        # 并返回 None，让外层 fallback 估算能执行。原实现把异常抛到外层
+        # try，导致「RPC 不可用则估算」的保护范围失效。
+        try:
+            rpc_resp = requests.post(
+                f"{clean_url}/rest/v1/rpc/get_table_size",
+                headers={
+                    "apikey": key,
+                    "Authorization": f"Bearer {key}",
+                    "Content-Type": "application/json"
+                },
+                timeout=10
+            )
+        except Exception as e:
+            logger.warning("[-] RPC 表大小查询网络异常，改用估算: %s", e)
+            return None
         if rpc_resp.status_code == 200:
-            return rpc_resp.json()
+            try:
+                return rpc_resp.json()
+            except Exception:
+                return None
         return None
 
     try:
@@ -185,7 +198,7 @@ def query_supabase():
             logger.info("  📊 基于总记录数的粗略估算:")
             try:
                 resp2 = client.table("resources").select("id", count="exact").limit(1).execute()
-                rec_count = resp2.count
+                rec_count = resp2.count or 0
                 # PostgreSQL 每行平均约 500-800 字节（含索引），这里保守估计 600 字节
                 est_size = rec_count * 600
                 logger.info("     记录数: %s", f"{rec_count:,}")
@@ -199,17 +212,20 @@ def query_supabase():
 
     # 4. 查询 PDF 文件数（有 pdf_path 的记录）
     # 注意：不能在上面的表大小分支里 return，否则此处永远不会执行。
+    # SQL 中 pdf_path != '' 对 NULL 为 unknown，单用 neq 会漏掉 NULL 行；
+    # 组合 not_.is_(..., "null") 同时排除 NULL 与空字符串。
     logger.info("[*] 正在查询 PDF 文件数...")
     try:
         resp = (
             client.table("resources")
             .select("id", count="exact")
+            .not_.is_("pdf_path", "null")
             .neq("pdf_path", "")
             .limit(1)
             .execute()
         )
         pdf_count = resp.count
-        logger.info("[+] 有 PDF 路径的记录: %s", f"{pdf_count:,}")
+        logger.info("[+] 有 PDF 路径的记录: %s", f"{pdf_count:,}" if pdf_count is not None else "未知")
     except Exception as e:
         logger.error("[-] 查询 PDF 记录数失败: %s", e)
 
@@ -245,6 +261,7 @@ def query_r2(year=None):
     total_count = 0
     total_size = 0
     year_stats = {}
+    scan_complete = True  # M21：分页列举是否完整（未被异常中断）
 
     for prefix in prefixes:
         logger.info("[*] 正在扫描 R2 前缀: %s", prefix)
@@ -266,23 +283,27 @@ def query_r2(year=None):
                     total_count += 1
                     total_size += size
 
-                    # 提取年份
+                    # L16 修复：根目录 PDF（如 pdf/foo.pdf，parts[1] 是文件名）与
+                    # Unknown_Year 等非数字目录也要归入统计，保证年份分布之和
+                    # 等于文件总数。无法识别年份的统一归入 Unknown_Year。
                     parts = key.split("/")
-                    if len(parts) >= 2:
+                    y = "Unknown_Year"
+                    if len(parts) >= 3 and parts[1].isdigit():
                         y = parts[1]
-                        if y.isdigit():
-                            year_stats[y] = year_stats.get(y, {"count": 0, "size": 0})
-                            year_stats[y]["count"] += 1
-                            year_stats[y]["size"] += size
+                    year_stats[y] = year_stats.get(y, {"count": 0, "size": 0})
+                    year_stats[y]["count"] += 1
+                    year_stats[y]["size"] += size
 
             logger.info("  [进度] 已扫描 %s 页", page_count)
         except Exception as e:
-            logger.error("[-] 查询 R2 失败 (%s): %s", prefix, e)
+            # M21：标记扫描不完整，避免部分累计值被当作完整总量输出
+            scan_complete = False
+            logger.error("[-] 查询 R2 失败 (%s): %s（本次统计为部分结果）", prefix, e)
             break
 
     # 输出结果
-    logger.info("[+] PDF 文件总数: %s", f"{total_count:,}")
-    logger.info("[+] PDF 总大小: %s (%s bytes)", format_size(total_size), f"{total_size:,}")
+    logger.info("[+] PDF 文件总数: %s" + ("（部分扫描，可能不完整）" if not scan_complete else ""), f"{total_count:,}")
+    logger.info("[+] PDF 总大小: %s (%s bytes)" + ("（部分扫描，可能不完整）" if not scan_complete else ""), format_size(total_size), f"{total_size:,}")
     logger.info("    💡 免费额度: 10 GB 存储 + 1,000,000 次 Class A 操作/月 (R2 Free Tier)")
 
     if year_stats:

@@ -9,11 +9,23 @@ from __future__ import annotations
 
 import glob
 import os
+import threading
+import time
 from typing import Any, Dict, List, Optional
 
 from config import PROJECT_ROOT
 
 from . import db
+
+# list_artifacts(limit=None) 需要遍历所有白名单根目录并逐个 stat 产物文件；
+# 下载/定位接口每次校验路径白名单都会调用它，高频下载时重复全量 I/O 代价明显。
+# 对全量结果加短 TTL 缓存，并用锁避免并发请求重复扫描同一批目录。
+_ARTIFACTS_ALL_TTL = 5.0
+# None 表示"未缓存"，空列表 [] 表示"已缓存且确实没有产物"。
+# 旧实现用 [] 初始化并以真值判断，导致空结果缓存永远不命中、每次请求都全扫。
+_ARTIFACTS_ALL_CACHE: Optional[List[Dict[str, Any]]] = None
+_ARTIFACTS_ALL_TS = 0.0
+_ARTIFACTS_ALL_LOCK = threading.Lock()
 
 # 备份文件名为 <db>.bak_<tag>_<timestamp>，必须用 *.bak* 才能一并匹配
 _SUFFIXES = ("*.bak*", "*.db", "*.sqlite", "*.csv", "*.md", "*.json", "*.log")
@@ -45,14 +57,17 @@ def _db_dir() -> str:
 
 
 def allowed_roots() -> List[str]:
-    """返回产物根目录（保留真实大小写，便于前端展示）。"""
+    """返回明确的产物根目录（保留真实大小写，便于前端展示）。
+
+    旧实现把整个 PROJECT_ROOT 当作准入根，配合扩展名扫描会把项目根下的普通
+    配置/日志/临时 DB 也列入可下载清单。这里只保留导出目录、缓存目录与数据库
+    同目录（后者仅扫 *.bak* 备份），不能只靠扩展名判断（M22）。
+    """
     roots = [
-        PROJECT_ROOT,
         _export_dir(),
         os.path.join(PROJECT_ROOT, "cache"),
-        # db-backup 的备份写在数据库同目录（可能位于项目之外）。这里只把
-        # 该目录纳入白名单，list_artifacts 对非标准根目录只扫描 *.bak*，
-        # 因此不会把主库同级的其它文件暴露成可下载产物。
+        # db-backup 的备份写在数据库同目录（可能就是项目根，也可能在项目之外）。
+        # list_artifacts 对该目录只扫描 *.bak*，不会把主库同级的其它文件暴露。
         _db_dir(),
     ]
     unique: List[str] = []
@@ -91,29 +106,30 @@ def _is_allowed_artifact_name(path: str) -> bool:
     name = os.path.basename(path).lower()
     if name.endswith(".bak") or ".bak_" in name:
         # 只允许数据库备份（<db>.db.bak_... / <db>.db.bak），避免把
-        # 项目根目录下任意 .bak 文件（配置/凭证备份等）暴露为可下载产物。
+        # 数据库同目录下任意 .bak 文件（配置/凭证备份等）暴露为可下载产物。
         return ".db.bak" in name or ".sqlite.bak" in name
     return os.path.splitext(name)[1] in _ALLOWED_EXT
 
 
-def list_artifacts(limit: Optional[int] = MAX_ITEMS) -> List[Dict[str, Any]]:
-    """按修改时间倒序列出备份 / 导出产物，供前端直接下载或定位。"""
+def _scan_artifacts() -> List[Dict[str, Any]]:
+    """实际遍历白名单根目录，返回按修改时间倒序的全量产物清单。"""
     seen = set()
     items: List[Dict[str, Any]] = []
     # 正在使用的 SQLite 主库不是「产物」，避免在清单里被误当作导出库下载
     live_db = os.path.normcase(os.path.realpath(db.get_db_path()))
-    standard_dirs = {
-        os.path.normcase(os.path.realpath(PROJECT_ROOT)),
-        os.path.normcase(os.path.realpath(_export_dir())),
-        os.path.normcase(os.path.realpath(os.path.join(PROJECT_ROOT, "cache"))),
-    }
+    export_root = os.path.normcase(os.path.realpath(_export_dir()))
+    cache_root = os.path.normcase(os.path.realpath(os.path.join(PROJECT_ROOT, "cache")))
+    db_root = os.path.normcase(os.path.realpath(_db_dir()))
     for root in allowed_roots():
         if not os.path.isdir(root):
             continue
         root_key = os.path.normcase(os.path.realpath(root))
-        # 数据库目录若不是项目/导出/缓存目录，只列出 .bak 备份，
-        # 避免暴露主库同级的其他 .db/.json/.log 文件。
-        patterns = _SUFFIXES if root_key in standard_dirs else ("*.bak*",)
+        # 数据库目录只列出 .bak 备份（即便它就是项目根），避免暴露主库同级的
+        # 其他 .db/.json/.log 文件；导出/缓存目录才按完整产物类型扫描。
+        if root_key == db_root and root_key not in (export_root, cache_root):
+            patterns = ("*.bak*",)
+        else:
+            patterns = _SUFFIXES
         for pattern in patterns:
             for path in glob.glob(os.path.join(root, pattern)):
                 if not os.path.isfile(path):
@@ -143,8 +159,27 @@ def list_artifacts(limit: Optional[int] = MAX_ITEMS) -> List[Dict[str, Any]]:
                     "size_mb": round(stat.st_size / (1024 * 1024), 2),
                     "mtime": int(stat.st_mtime),
                 })
-    sorted_items = sorted(items, key=lambda item: item["mtime"], reverse=True)
-    return sorted_items if limit is None else sorted_items[:limit]
+    return sorted(items, key=lambda item: item["mtime"], reverse=True)
+
+
+def _all_artifacts() -> List[Dict[str, Any]]:
+    """带短 TTL 的全量清单，供路径白名单校验复用，避免每次下载重复全量扫描。"""
+    global _ARTIFACTS_ALL_CACHE, _ARTIFACTS_ALL_TS
+    now = time.monotonic()
+    with _ARTIFACTS_ALL_LOCK:
+        if _ARTIFACTS_ALL_CACHE is not None and now - _ARTIFACTS_ALL_TS < _ARTIFACTS_ALL_TTL:
+            return list(_ARTIFACTS_ALL_CACHE)
+        scanned = _scan_artifacts()
+        _ARTIFACTS_ALL_CACHE = scanned
+        _ARTIFACTS_ALL_TS = time.monotonic()
+        return list(scanned)
+
+
+def list_artifacts(limit: Optional[int] = MAX_ITEMS) -> List[Dict[str, Any]]:
+    """按修改时间倒序列出备份 / 导出产物，供前端直接下载或定位。"""
+    if limit is None:
+        return _all_artifacts()
+    return _scan_artifacts()[:limit]
 
 
 def resolve_for_request(raw: str) -> Optional[str]:
@@ -158,8 +193,8 @@ def resolve_for_request(raw: str) -> Optional[str]:
     if os.path.isfile(real):
         if not _is_allowed_artifact_name(real):
             return None
-        # 白名单根目录可能是整个导出盘（如 D:\），若不限制为清单内文件，
-        # 接口会变成任意 .md/.json/.log 的本地文件下载器。
+        # 白名单根目录虽收窄到产物子目录，仍须限制为清单内文件，
+        # 否则目录内新增的任意 .md/.json/.log 都会被当成可下载产物。
         # 白名单必须覆盖全部产物，不能只取展示用的前 60 条，否则产物
         # 超过上限后旧文件的下载/定位链接会莫名 404。
         known_files = {
@@ -167,6 +202,16 @@ def resolve_for_request(raw: str) -> Optional[str]:
             for item in list_artifacts(limit=None)
         }
         if norm not in known_files:
+            # 缓存只是候选集合优化，不能当最终存在性判定：产物在 TTL 窗口内
+            # 刚落盘时旧快照还没有它，直接返回 None 会造成新产物短暂 404。
+            # 未命中时绕过缓存实时重扫一次，既补齐陈旧窗口，又不放宽白名单。
+            known_files = {
+                os.path.normcase(os.path.realpath(item["path"]))
+                for item in _scan_artifacts()
+            }
+        # 最终存在性以文件系统当前状态为准（缓存/实时清单只作候选优化），
+        # 产物刚被删除时立即失效，不会返回已不存在的路径。
+        if norm not in known_files or not os.path.isfile(real):
             return None
         return real
     if os.path.isdir(real):
@@ -176,9 +221,14 @@ def resolve_for_request(raw: str) -> Optional[str]:
             os.path.normcase(os.path.realpath(item["dir"]))
             for item in list_artifacts(limit=None)
         }
+        if norm not in known_dirs:
+            known_dirs = {
+                os.path.normcase(os.path.realpath(item["dir"]))
+                for item in _scan_artifacts()
+            }
         root_dirs = {
             os.path.normcase(os.path.realpath(root)) for root in allowed_roots()
         }
-        if norm in known_dirs or norm in root_dirs:
+        if (norm in known_dirs or norm in root_dirs) and os.path.isdir(real):
             return real
     return None

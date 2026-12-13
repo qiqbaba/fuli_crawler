@@ -5,43 +5,14 @@ import warnings
 # 忽略 asyncio 中的 "Task was destroyed but it is pending!" 运行时警告
 warnings.filterwarnings("ignore", category=RuntimeWarning, message="Task was destroyed but it is pending")
 
-from config import get_db_path, use_supabase, SUPABASE_URL, SUPABASE_KEY, is_local_mode
-from utils.db_manager import DBManager, SupabaseDBManager
+# Windows下控制台强制使用utf-8编码输出，防止中文乱码。
+# 必须先于任何项目模块导入执行，否则这些模块在 import 阶段打印的中文会乱码或抛编码异常。
 from utils import setup_console_utf8
+setup_console_utf8()
+
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
-from crawlers.seju_crawler import SejuCrawler
-from crawlers.u3c3_crawler import U3c3Crawler
-from crawlers.datang_crawler import DatangCrawler
-from crawlers.gcbt_crawler import GcbtCrawler
-from crawlers.madou_crawler import MadouCrawler
-from crawlers.jingpin_toupai_crawler import JingpinToupaiCrawler
-from crawlers.taose_crawler import TaoseCrawler
-from crawlers.dashen_crawler import DashenCrawler
-from crawlers.tanhua_crawler import TanhuaCrawler
-from crawlers.jingpin_crawler import JingpinCrawler
-from crawlers.mianfei_guochan_crawler import MianfeiGuochanCrawler
-
-
-# Windows下控制台强制使用utf-8编码输出，防止中文乱码
-setup_console_utf8()
-
-# 爬虫注册表：集中管理所有爬虫的类
-# 默认结束页码和并发数由爬虫类自身声明（default_end_page / default_workers）
-CRAWLER_REGISTRY = {
-    "seju":         SejuCrawler,
-    "u3c3":         U3c3Crawler,
-    "datang":       DatangCrawler,
-    "gcbt":         GcbtCrawler,
-    "madou":        MadouCrawler,
-    "jingpin_toupai": JingpinToupaiCrawler,
-    "taose":        TaoseCrawler,
-    "dashen":       DashenCrawler,
-    "tanhua":       TanhuaCrawler,
-    "jingpin":      JingpinCrawler,
-    "mianfei_guochan": MianfeiGuochanCrawler,
-}
 
 # 交互式爬虫选择菜单
 CRAWLER_CHOICES = [
@@ -59,8 +30,67 @@ CRAWLER_CHOICES = [
 ]
 
 
-def _prompt_page_number(prompt: str, default: int, non_interactive: bool = False) -> int:
-    """交互式询问页码，支持非 TTY 环境和非交互模式自动使用默认值"""
+def _positive_int(value: str) -> int:
+    """argparse type：要求正整数，0 与负数直接拒绝，避免线程池/重试循环按非预期语义运行。"""
+    try:
+        result = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("必须是正整数")
+    if result < 1:
+        raise argparse.ArgumentTypeError("必须是大于 0 的正整数")
+    return result
+
+
+def _failure_exit_code(crawler, crawler_name: str, current: int) -> int:
+    """按爬虫失败标记判定退出码：熔断/站点不可用/零入库失败均返回 1，否则保留 current。
+
+    正常完成、用户中断、异常收尾三条路径共用，避免中断路径丢失熔断状态。
+    """
+    # 检查是否触发熔断 (方案 2: 熔断时以非零状态码退出，GitHub Action Job 标红)
+    # 站点级不可达（如 gcbt 健康检查失败）必须同样非零退出，否则 CI
+    # 会把"站点挂了、本次跳过"误判为成功（summary 已写 site_unavailable）。
+    if getattr(crawler, 'site_unavailable', False):
+        logger.critical("\n" + "!" * 60)
+        logger.critical(
+            "🚨 [站点不可用退出] 爬虫 [%s] 站点不可达，本次跳过抓取（CI 需感知）",
+            crawler_name,
+        )
+        logger.critical("!" * 60)
+        return 1
+    if getattr(crawler, 'circuit_breaker_tripped', False):
+        logger.critical("\n" + "!" * 60)
+        logger.critical("🚨 [爬虫熔断退出] 爬虫 [%s] 触发连续失败熔断: %s", crawler_name, getattr(crawler, 'circuit_breaker_reason', ''))
+        logger.critical("!" * 60)
+        return 1
+    if (
+        getattr(crawler, 'total_inserted_count', 0) == 0
+        and (
+            getattr(crawler, 'total_failed_pages', 0) > 0
+            or getattr(crawler, 'total_failed_items', 0) > 0
+        )
+    ):
+        # 失败页数未达到熔断阈值时，零入库仍必须非零退出，
+        # 否则 CI/任务摘要会把一次完全失败的运行显示为成功。
+        logger.critical("\n" + "!" * 60)
+        logger.critical(
+            "🚨 [爬虫失败退出] 爬虫 [%s] 零入库 (失败/空页 %s 个, 失败详情 %s 条)",
+            crawler_name,
+            getattr(crawler, 'total_failed_pages', 0),
+            getattr(crawler, 'total_failed_items', 0),
+        )
+        logger.critical("!" * 60)
+        return 1
+    return current
+
+
+def _prompt_page_number(
+    prompt: str, default: int, non_interactive: bool = False, on_cancel=None
+) -> int:
+    """交互式询问页码，支持非 TTY 环境和非交互模式自动使用默认值。
+
+    on_cancel: 中断时的资源清理回调（此时数据库可能已打开），确保 Ctrl+C/EOF
+    退出前释放数据库，避免绕过主流程 try/finally 导致连接泄漏。
+    """
     if non_interactive or not sys.stdin.isatty():
         return default
     try:
@@ -68,6 +98,8 @@ def _prompt_page_number(prompt: str, default: int, non_interactive: bool = False
         return int(val) if val else default
     except (KeyboardInterrupt, EOFError):
         print("\n[-] 运行已取消")
+        if on_cancel:
+            on_cancel()
         sys.exit(0)
     except ValueError:
         print(f"[-] 输入无效，使用默认值: {default}")
@@ -117,9 +149,9 @@ def main():
     )
     parser.add_argument(
         "--workers", "-w",
-        type=int,
+        type=_positive_int,
         default=None,
-        help="并发线程数 (默认: Playwright爬虫seju/datang等为8, u3c3为50)"
+        help="并发线程数，须为正整数 (默认: Playwright爬虫seju/datang等为8, u3c3为50)"
     )
     parser.add_argument(
         "--no-early-stop",
@@ -146,24 +178,34 @@ def main():
         help="禁用 PDF 生成和相关图片下载，仅爬取结构化元数据以实现极致提速"
     )
     
-    # 代理相关参数
-    parser.add_argument(
+    # 代理相关参数：--proxy 与 --no-proxy 互斥，避免固定代理被静默忽略
+    proxy_group = parser.add_mutually_exclusive_group()
+    proxy_group.add_argument(
         "--proxy",
         type=str,
         default=None,
         help="指定固定代理地址，格式如 http://host:port 或 http://user:pass@host:port (覆盖环境变量 CRAWLER_PROXY)"
     )
-    parser.add_argument(
+    proxy_group.add_argument(
         "--no-proxy",
         action="store_true",
         default=False,
         help="禁用所有代理 (忽略环境变量 CRAWLER_PROXY 和 ENABLE_PROXY_MANAGER)"
     )
-    parser.add_argument(
+    # --proxy-manager 与 --no-proxy-manager 互斥；默认 None 表示沿用环境变量，
+    # 显式传入才能覆盖，支持命令行临时关闭已由环境启用的代理管理器。
+    proxy_mgr_group = parser.add_mutually_exclusive_group()
+    proxy_mgr_group.add_argument(
         "--proxy-manager",
         action="store_true",
-        default=False,
-        help="启用自动代理管理器 (从免费代理源获取并轮换代理，覆盖环境变量 ENABLE_PROXY_MANAGER)"
+        default=None,
+        help="启用自动代理管理器 (覆盖环境变量 ENABLE_PROXY_MANAGER)"
+    )
+    proxy_mgr_group.add_argument(
+        "--no-proxy-manager",
+        action="store_true",
+        default=None,
+        help="禁用自动代理管理器 (覆盖环境变量 ENABLE_PROXY_MANAGER)"
     )
     
     # 反检测 / Stealth 相关参数
@@ -189,21 +231,21 @@ def main():
     # 重试与熔断相关参数
     parser.add_argument(
         "--max-retries",
-        type=int,
+        type=_positive_int,
         default=None,
-        help="最大请求重试次数"
+        help="最大请求重试次数（正整数）"
     )
     parser.add_argument(
         "--max-pdf-retries",
-        type=int,
+        type=_positive_int,
         default=None,
-        help="最大 PDF 生成重试次数"
+        help="最大 PDF 生成重试次数（正整数）"
     )
     parser.add_argument(
         "--max-failed-pages",
-        type=int,
+        type=_positive_int,
         default=None,
-        help="连续失败/未提取到有效项的熔断阈值页数 (默认: 各爬虫自身默认值 5)"
+        help="连续失败/未提取到有效项的熔断阈值页数 (默认: 各爬虫自身默认值 5，正整数)"
     )
     
     args = parser.parse_args()
@@ -237,17 +279,53 @@ def main():
             except ValueError:
                 args.crawler = "seju"
     
-    # 设定全局运行模式
-    if args.mode != "auto":
-        from config import set_run_mode
-        set_run_mode(args.mode)
-    
-    # 设定代理参数
-    from config import set_runtime_proxy, get_crawler_proxy, is_proxy_manager_enabled
+    # 设定全局运行模式；必须在导入依赖运行模式的 crawler/bridge/sync 模块之前完成。
+    from config import set_run_mode
+    set_run_mode(args.mode)
+
+    # 运行模式确定后再导入依赖 config/crawler 的模块，避免 PDF 根目录在运行模式覆盖前固化。
+    from config import get_db_path, use_supabase, SUPABASE_URL, SUPABASE_KEY, is_local_mode
+    from utils.db_manager import DBManager, SupabaseDBManager
+    from crawlers.seju_crawler import SejuCrawler
+    from crawlers.u3c3_crawler import U3c3Crawler
+    from crawlers.datang_crawler import DatangCrawler
+    from crawlers.gcbt_crawler import GcbtCrawler
+    from crawlers.madou_crawler import MadouCrawler
+    from crawlers.jingpin_toupai_crawler import JingpinToupaiCrawler
+    from crawlers.taose_crawler import TaoseCrawler
+    from crawlers.dashen_crawler import DashenCrawler
+    from crawlers.tanhua_crawler import TanhuaCrawler
+    from crawlers.jingpin_crawler import JingpinCrawler
+    from crawlers.mianfei_guochan_crawler import MianfeiGuochanCrawler
+
+    # 爬虫注册表：集中管理所有爬虫的类，改在运行模式确定后构建。
+    # 默认结束页码和并发数由爬虫类自身声明（default_end_page / default_workers）
+    crawler_registry = {
+        "seju":         SejuCrawler,
+        "u3c3":         U3c3Crawler,
+        "datang":       DatangCrawler,
+        "gcbt":         GcbtCrawler,
+        "madou":        MadouCrawler,
+        "jingpin_toupai": JingpinToupaiCrawler,
+        "taose":        TaoseCrawler,
+        "dashen":       DashenCrawler,
+        "tanhua":       TanhuaCrawler,
+        "jingpin":      JingpinCrawler,
+        "mianfei_guochan": MianfeiGuochanCrawler,
+    }
+
+    # 设定代理参数。--proxy-manager / --no-proxy-manager 任一显式传入才覆盖环境变量。
+    from config import set_runtime_proxy, get_crawler_proxy, is_proxy_manager_enabled, _mask_proxy_url
+    if args.proxy_manager:
+        enable_proxy_manager = True
+    elif args.no_proxy_manager:
+        enable_proxy_manager = False
+    else:
+        enable_proxy_manager = None
     set_runtime_proxy(
         proxy_url=args.proxy,
         disable_proxy=args.no_proxy,
-        enable_proxy_manager=args.proxy_manager if args.proxy_manager else None
+        enable_proxy_manager=enable_proxy_manager
     )
     
     # 设定反检测参数
@@ -263,7 +341,8 @@ def main():
     if args.no_proxy:
         logger.info("[*] 代理已禁用 (--no-proxy)")
     elif effective_proxy:
-        logger.info("[*] 使用固定代理: %s", effective_proxy)
+        # M1 修复：代理 URL 可能含 user:password，脱敏后再写入日志/CI 输出。
+        logger.info("[*] 使用固定代理: %s", _mask_proxy_url(effective_proxy))
     elif proxy_manager_on:
         logger.info("[*] 代理管理器已启用 (--proxy-manager)")
         logger.info("[*] 代理将在爬虫启动时自动获取和验证")
@@ -286,8 +365,8 @@ def main():
     crawler = None
     default_end = 1
 
-    if args.crawler in CRAWLER_REGISTRY:
-        crawler_cls = CRAWLER_REGISTRY[args.crawler]
+    if args.crawler in crawler_registry:
+        crawler_cls = crawler_registry[args.crawler]
         try:
             crawler = crawler_cls(db_manager)
         except Exception as e:
@@ -312,11 +391,15 @@ def main():
         
     start_page = args.start
     if start_page is None:
-        start_page = _prompt_page_number("请输入起始页码", 1, args.non_interactive)
+        start_page = _prompt_page_number(
+            "请输入起始页码", 1, args.non_interactive, on_cancel=db_manager.close
+        )
 
     end_page = args.end
     if end_page is None:
-        end_page = _prompt_page_number("请输入结束页码", default_end, args.non_interactive)
+        end_page = _prompt_page_number(
+            "请输入结束页码", default_end, args.non_interactive, on_cancel=db_manager.close
+        )
 
     # 做基本的验证
     if start_page < 1:
@@ -334,6 +417,7 @@ def main():
                 args.resume = True
         except (KeyboardInterrupt, EOFError):
             print("\n[-] 运行已取消")
+            db_manager.close()
             sys.exit(0)
     
     is_test = args.test
@@ -346,6 +430,7 @@ def main():
         logger.info("[*] 断点续爬模式已启用，将自动跳过已完成板块/页面")
     
     interrupted = False
+    run_exception = None
     exit_code = 0
     try:
         crawler.run(
@@ -360,58 +445,51 @@ def main():
         )
     except KeyboardInterrupt:
         interrupted = True
+        # 中断退出码在 finally 中统一判定：若爬虫已标记熔断/站点不可用，优先用 1，
+        # 否则用 128 + SIGINT(2) = 130。
         logger.warning("\n[-] 用户中断，跳过统计，正在释放资源...")
+    except Exception as exc:
+        # 业务异常不让 finally 误报"完成"；异常照常向上抛出，由 finally 决定是否加固退出码。
+        run_exception = exc
         raise
     finally:
-        if not interrupted:
+        if not interrupted and run_exception is None:
             # 输出三个平台的数据统计信息
             logger.info("\n" + "=" * 50)
-            logger.info("📊 爬虫完成，正在输出平台数据统计...")
+            logger.info("📊 爬虫运行结束，正在输出平台数据统计...")
             logger.info("=" * 50)
             try:
                 try:
                     from sync.stats import query_supabase, query_r2, query_dynamodb
-                    query_supabase()
-                    query_r2()
-                    query_dynamodb()
                 except ImportError as ie:
                     logger.error("[-] 统计模块导入失败（不影响爬虫结果）: %s", ie)
-                except Exception as e:
-                    logger.error("[-] 统计查询失败: %s", e)
+                else:
+                    # 三个平台各自独立查询：单个平台失败只记录自身错误，不影响其余平台统计
+                    for platform_name, query_fn in (
+                        ("Supabase", query_supabase),
+                        ("R2", query_r2),
+                        ("DynamoDB", query_dynamodb),
+                    ):
+                        try:
+                            query_fn()
+                        except ImportError as ie:
+                            logger.error("[-] %s 统计依赖导入失败（不影响爬虫结果）: %s", platform_name, ie)
+                        except Exception as e:
+                            logger.error("[-] %s 统计查询失败: %s", platform_name, e)
             finally:
                 logger.info("[*] 正在释放数据库资源...")
                 db_manager.close()
                 logger.info("[+] 数据库已安全关闭！")
-                
-                # 检查是否触发熔断 (方案 2: 熔断时以非零状态码退出，GitHub Action Job 标红)
-                if getattr(crawler, 'circuit_breaker_tripped', False):
-                    logger.critical("\n" + "!" * 60)
-                    logger.critical("🚨 [爬虫熔断退出] 爬虫 [%s] 触发连续失败熔断: %s", args.crawler, getattr(crawler, 'circuit_breaker_reason', ''))
-                    logger.critical("!" * 60)
-                    exit_code = 1
-                elif (
-                    getattr(crawler, 'total_inserted_count', 0) == 0
-                    and (
-                        getattr(crawler, 'total_failed_pages', 0) > 0
-                        or getattr(crawler, 'total_failed_items', 0) > 0
-                    )
-                ):
-                    # 失败页数未达到熔断阈值时，零入库仍必须非零退出，
-                    # 否则 CI/任务摘要会把一次完全失败的运行显示为成功。
-                    logger.critical("\n" + "!" * 60)
-                    logger.critical(
-                        "🚨 [爬虫失败退出] 爬虫 [%s] 零入库 (失败/空页 %s 个, 失败详情 %s 条)",
-                        args.crawler,
-                        getattr(crawler, 'total_failed_pages', 0),
-                        getattr(crawler, 'total_failed_items', 0),
-                    )
-                    logger.critical("!" * 60)
-                    exit_code = 1
+
+                exit_code = _failure_exit_code(crawler, args.crawler, exit_code)
         else:
-            # 中断时仅释放资源，跳过统计
+            # 中断或异常时仅释放资源，跳过统计；同样检查失败标记避免把熔断误报为正常中断。
             logger.info("[*] 正在释放数据库资源...")
             db_manager.close()
             logger.info("[+] 数据库已安全关闭！")
+            if interrupted and exit_code == 0:
+                fail_code = _failure_exit_code(crawler, args.crawler, 0)
+                exit_code = fail_code if fail_code else 130
 
     # 在 finally 之外退出，避免 SystemExit 覆盖真正的运行异常
     if exit_code:

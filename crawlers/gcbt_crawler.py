@@ -58,20 +58,36 @@ class GcbtCrawler(PlaywrightBaseCrawler):
         让坏代理尽快降到熔断阈值（fail_count>=2 或 score<=-3）后从池中剔除，
         下一轮重抽即可拿到更可能可用的代理，避免连续抽到死代理直接放弃。
         """
-        from config import get_effective_proxy, is_proxy_manager_enabled
+        from config import get_effective_proxy, is_proxy_manager_enabled, get_crawler_proxy
         from utils.proxy_manager import get_proxy_manager
 
         proxy_manager = get_proxy_manager() if is_proxy_manager_enabled() else None
+        # E11: 固定代理必须全程使用；末次直连兜底只在无固定代理时生效，
+        # 否则用户强制指定的固定代理会被健康检查最后一次请求绕过。
+        fixed_proxy = get_crawler_proxy()
 
         for i in range(attempts):
             is_last = (i == attempts - 1)
-            proxies = None if is_last else get_effective_proxy(source=self.source_name)
-            if is_last and i > 0:
-                self.log.warning("[gcbt] 前 %s 次代理探测失败，健康检查末次切换直连兜底", i)
+            if is_last and not fixed_proxy:
+                proxies = None
+                if i > 0:
+                    self.log.warning("[gcbt] 前 %s 次代理探测失败，健康检查末次切换直连兜底", i)
+            else:
+                proxies = get_effective_proxy(source=self.source_name)
             try:
                 r = requests.get(self.base_url, impersonate="chrome120",
                                  timeout=(4, 15), proxies=proxies)
                 if r.status_code == 200:
+                    # HTTP 200 也可能是反爬软错误页/跳转页，必须用站点标识校验正文，
+                    # 否则会把不可达站点误判为可用并继续抓取触发熔断。
+                    expected = getattr(self, 'proxy_expected_content', None)
+                    body = r.text or ""
+                    if expected and expected not in body:
+                        self.log.warning("[-] 站点健康检查 HTTP 200 但正文缺少站点标识 '%s'，按不可用处理 (代理=%s, %s/%s)",
+                                         expected, (proxies or {}).get("http", "直连"), i + 1, attempts)
+                        if proxies and proxy_manager:
+                            self._report_proxy_failure(proxies, manager=proxy_manager)
+                        continue
                     if proxies and proxy_manager:
                         proxy_manager.report_success(proxies.get("http", ""), source=self.source_name)
                     return True
@@ -106,13 +122,41 @@ class GcbtCrawler(PlaywrightBaseCrawler):
             self.log.warning(msg)
             print(f"::warning title=站点暂不可用 [{self.source_name}]::{msg}", flush=True)
 
-            # 提前 return 也必须走 on_finish()：基类 run() 通过 finally 保证
-            # 摘要生成与 Playwright 资源释放，这里手动补齐等价生命周期，
-            # 避免 summary_gcbt.json 缺失导致汇总 Job 误判。
+            # 提前 return 也必须走 on_finish() 释放 Playwright 资源。
+            # 但基类 on_finish()/_write_crawler_summary() 会把零入库、零失败的本次运行
+            # 误判为 success，因此这里在 on_finish() 之后覆盖写入站点不可用专用摘要。
             try:
                 self.on_finish()
             except Exception as e:
                 self.log.warning("站点不可用跳过时释放资源/生成摘要失败: %s", e)
+
+            # E10: 站点级不可达不能报 success，显式写 site_unavailable 摘要供汇总 Job 识别
+            try:
+                import json
+                import os
+                os.makedirs("logs", exist_ok=True)
+                duration_str = self.format_elapsed_time(time.time() - self.start_time) if self.start_time else "0秒"
+                summary_data = {
+                    "crawler": self.source_name,
+                    "status": "site_unavailable",
+                    "site_unavailable": True,
+                    "circuit_break": False,
+                    "circuit_break_reason": "",
+                    "failed_categories": [],
+                    "failed_category_reasons": {},
+                    "completed_categories": [],
+                    "total_crawled_pages": 0,
+                    "total_failed_pages": 0,
+                    "total_failed_items": 0,
+                    "total_inserted": 0,
+                    "total_skipped": 0,
+                    "duration": duration_str,
+                }
+                summary_path = os.path.join("logs", f"summary_{self.source_name}.json")
+                with open(summary_path, "w", encoding="utf-8") as f:
+                    json.dump(summary_data, f, ensure_ascii=False, indent=2)
+            except Exception as e:
+                self.log.warning("写入站点不可用摘要失败: %s", e)
             return
         self.site_unavailable = False
         return super().run(
@@ -263,8 +307,8 @@ class GcbtCrawler(PlaywrightBaseCrawler):
                         download_links.append(f"magnet:?xt=urn:btih:{btih}")
 
         if download_links:
-            # 优先采用磁力链接
-            magnet_links = [l for l in download_links if l.startswith('magnet:')]
+            # M18：选择磁力时同样忽略大小写，兼容大写 MAGNET: 链接。
+            magnet_links = [l for l in download_links if l.lower().startswith('magnet:')]
             if magnet_links:
                 resource_link = magnet_links[0]
             else:

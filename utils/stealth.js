@@ -7,8 +7,10 @@
         if ('webdriver' in navProto) {
             delete navProto.webdriver;
         }
+        // L2 修复：真实非自动化 Chrome 中 navigator.webdriver 为布尔 false，
+        // 而非 undefined。检测脚本常用 `navigator.webdriver !== false` 判定自动化。
         Object.defineProperty(navProto, 'webdriver', {
-            get: function () { return undefined; },
+            get: function () { return false; },
             configurable: true,
             enumerable: true
         });
@@ -34,10 +36,40 @@
             this.name = name;
             this.filename = filename;
             this.description = desc;
-            this.length = 0;
+            // L1 修复：真实 PDF 插件关联至少 1 个 MIME 类型
+            this.length = 2;
             Object.setPrototypeOf(this, Plugin.prototype);
-            this.item = function () { return null; };
-            this.namedItem = function () { return null; };
+            // M8 修复：Plugin.item(index) 必须返回该索引对应的 MimeType 对象，
+            // 其 enabledPlugin 回指当前插件；越界才返回 null。
+            // 这样 navigator.plugins[0].item(0).enabledPlugin === navigator.plugins[0]
+            // 的交叉校验与真实 Chrome 一致。
+            var _mimeDefs = [
+                { type: 'application/pdf', description: 'Portable Document Format', suffixes: 'pdf' },
+                { type: 'text/pdf', description: 'Portable Document Format', suffixes: 'pdf' }
+            ];
+            this.item = function (index) {
+                var idx = Number(index);
+                if (!isFinite(idx) || Math.floor(idx) !== idx || idx < 0 || idx >= this.length) {
+                    return null;
+                }
+                var def = _mimeDefs[idx];
+                if (!def) return null;
+                var mime = {
+                    type: def.type,
+                    description: def.description,
+                    suffixes: def.suffixes,
+                    enabledPlugin: this
+                };
+                try { Object.setPrototypeOf(mime, MimeType.prototype); } catch (_) { }
+                return mime;
+            };
+            this.namedItem = function (type) {
+                for (var m = 0; m < this.length; m++) {
+                    var mimeItem = this.item(m);
+                    if (mimeItem && mimeItem.type === type) return mimeItem;
+                }
+                return null;
+            };
         }
         function _FakePluginArray() {
             var plugins = [
@@ -54,9 +86,16 @@
             this.refresh = function () { };
             Object.setPrototypeOf(this, PluginArray.prototype);
         }
+        // M7 修复：真实浏览器中 navigator.plugins 是单例，
+        // `navigator.plugins === navigator.plugins` 必须为 true。缓存实例。
+        var _plugins_singleton = null;
         Object.defineProperty(navigator, 'plugins', {
-            get: function () { return new _FakePluginArray(); },
-            configurable: true
+            get: function () {
+                if (!_plugins_singleton) _plugins_singleton = new _FakePluginArray();
+                return _plugins_singleton;
+            },
+            configurable: true,
+            enumerable: true
         });
     } catch (_) { }
 
@@ -68,7 +107,9 @@
             this.type = type;
             this.description = desc;
             this.suffixes = suffixes;
-            this.enabledPlugin = null;
+            // L1 修复：MIME 类型的 enabledPlugin 应指向真实 PDF 插件对象，
+            // 而非 null（与 plugins[].length 交叉校验）
+            this.enabledPlugin = (navigator.plugins && navigator.plugins[0]) || null;
             Object.setPrototypeOf(this, MimeType.prototype);
         }
         function _FakeMimeTypeArray() {
@@ -82,9 +123,15 @@
             this.namedItem = function (n) { for (var k = 0; k < this.length; k++) { if (this[k].type === n) return this[k]; } return null; };
             Object.setPrototypeOf(this, MimeTypeArray.prototype);
         }
+        // M7 修复：mimeTypes 同样必须是单例
+        var _mimeTypes_singleton = null;
         Object.defineProperty(navigator, 'mimeTypes', {
-            get: function () { return new _FakeMimeTypeArray(); },
-            configurable: true
+            get: function () {
+                if (!_mimeTypes_singleton) _mimeTypes_singleton = new _FakeMimeTypeArray();
+                return _mimeTypes_singleton;
+            },
+            configurable: true,
+            enumerable: true
         });
     } catch (_) { }
 
@@ -104,10 +151,20 @@
     try {
         if (window.chrome) {
             if (!window.chrome.runtime) window.chrome.runtime = {};
+            // L3 修复：每个方法用独立函数，避免 connect === sendMessage 被检测；
+            // getURL / getManifest 返回符合真实契约的值而非 undefined。
+            var _safeStubs = {
+                connect: function () { return { onMessage: { addListener: function () { } }, postMessage: function () { }, disconnect: function () { } }; },
+                sendMessage: function () { },
+                getManifest: function () { return {}; },
+                getURL: function (path) { return 'chrome-extension://invalid/' + (path || ''); },
+                reload: function () { },
+                restart: function () { }
+            };
             var _safeMethods = ['connect', 'sendMessage', 'getManifest', 'getURL', 'reload', 'restart'];
             for (var j = 0; j < _safeMethods.length; j++) {
                 if (typeof window.chrome.runtime[_safeMethods[j]] !== 'function') {
-                    window.chrome.runtime[_safeMethods[j]] = function () { };
+                    window.chrome.runtime[_safeMethods[j]] = _safeStubs[_safeMethods[j]];
                 }
             }
             if (!window.chrome.webstore) window.chrome.webstore = {};
@@ -124,10 +181,20 @@
             var _origQuery = navigator.permissions.query.bind(navigator.permissions);
             navigator.permissions.query = function (desc) {
                 var _grantedNames = ['notifications', 'clipboard-read', 'clipboard-write', 'geolocation'];
-                if (desc && _grantedNames.indexOf(desc.name) !== -1) {
-                    return Promise.resolve({ state: 'granted', onchange: null });
+                // L3 修复：返回真实 PermissionStatus 形态的对象。
+                // 优先用原始 query 成功结果克隆状态，失败时用原型链伪装实例，
+                // 使 `instanceof PermissionStatus` 成立。
+                function _fakeStatus(state) {
+                    var status = { state: state, onchange: null };
+                    if (typeof PermissionStatus !== 'undefined' && PermissionStatus.prototype) {
+                        try { Object.setPrototypeOf(status, PermissionStatus.prototype); } catch (_) { }
+                    }
+                    return status;
                 }
-                return _origQuery(desc)['catch'](function () { return { state: 'prompt', onchange: null }; });
+                if (desc && _grantedNames.indexOf(desc.name) !== -1) {
+                    return Promise.resolve(_fakeStatus('granted'));
+                }
+                return _origQuery(desc)['catch'](function () { return _fakeStatus('prompt'); });
             };
         }
     } catch (_) { }
@@ -165,14 +232,4 @@
         }
     } catch (_) { }
 
-    // ============================================================
-    // 10. Headless Chromium 额外修补 (仅限 headless)
-    // ============================================================
-    try {
-        // headless Chrome 缺少这些 userAgent 中的特征
-        var _currUA = navigator.userAgent;
-        if (_currUA.indexOf('Headless') !== -1 || _currUA.indexOf('headless') !== -1) {
-            // 由 Playwright 替换 userAgent，这里仅做兜底
-        }
-    } catch (_) { }
 })();

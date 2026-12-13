@@ -16,15 +16,26 @@ _proxy_manager: Optional[ProxyPool] = None
 _proxy_manager_lock = threading.Lock()
 
 
+def should_enable_proxy_manager() -> bool:
+    """统一判断代理管理器是否启用（M22：config 与 proxy_manager 共用此入口）。
+
+    本地模式（is_local_mode）或显式启用（is_proxy_manager_enabled）任一为真即启用；
+    显式禁用（disable_proxy）优先级最高，任何模式下都不启用代理池。
+    get_proxy_string / config.get_effective_proxy* 都必须走此函数，避免判定分叉。
+    """
+    from config import is_local_mode, is_proxy_manager_enabled, is_proxy_disabled
+    if is_proxy_disabled():
+        return False
+    return is_local_mode() or is_proxy_manager_enabled()
+
+
 def get_proxy_manager() -> Optional[ProxyPool]:
     """获取全局代理管理器实例"""
     global _proxy_manager
-    from config import is_local_mode, is_proxy_manager_enabled, PROXY_CACHE_TTL
-    local_on = is_local_mode()
-    mgr_on = is_proxy_manager_enabled()
+    from config import PROXY_CACHE_TTL
     with _proxy_manager_lock:
         if _proxy_manager is None:
-            if local_on or mgr_on:
+            if should_enable_proxy_manager():
                 _proxy_manager = ProxyPool(cache_ttl=PROXY_CACHE_TTL)
             else:
                 return None
@@ -80,7 +91,7 @@ def get_proxy_string(exclusive: bool = True, source: Optional[str] = None) -> st
         exclusive: 是否使用线程独占模式。默认为 True（给 Playwright 等长效客户端使用）
         source: 针对的爬虫源名称
     """
-    from config import get_crawler_proxy, is_proxy_manager_enabled
+    from config import get_crawler_proxy
     
     # 1. 优先使用命令行或环境变量中配置的固定代理
     fixed_proxy = get_crawler_proxy()
@@ -88,7 +99,8 @@ def get_proxy_string(exclusive: bool = True, source: Optional[str] = None) -> st
         return fixed_proxy
         
     # 2. 如果没有指定固定代理且启用了代理IP管理器，使用管理器拿代理
-    if is_proxy_manager_enabled():
+    #    C2-4：与 get_proxy_manager 共用统一判定，本地模式不再失效。
+    if should_enable_proxy_manager():
         manager = get_proxy_manager()
         if manager:
             if exclusive:

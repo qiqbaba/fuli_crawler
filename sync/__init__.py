@@ -20,13 +20,34 @@
    - AWS DynamoDB (NoSQL)   : 查询表状态、记录总数、表大小字节数及读写容量模式配置
 
 5. export_urls_magnets.py: 本地数据库 URL 与磁力链接独立导出
-   - 将本地 SQLite 中的 URL 与 magnet 磁力链接抽取并导出为结构精简的独立 SQLite 数据库 (D:\\urls_only.db)
+   - 将本地 SQLite 中的 URL 与磁力链接去重抽取并导出为结构精简的独立 SQLite 数据库，
+     默认位于统一导出目录（fixes.db_utils.get_export_dir()）下的 urls_only.db，可用 URLS_EXPORT_PATH 覆盖
 """
 
-from sync.stats import query_supabase, query_r2, query_dynamodb
-from sync.r2_sync import get_r2_client
-from sync.dynamodb_sync import get_dynamodb_client
-from sync.supabase_sync import get_supabase_client
+# PEP 562 惰性导入：仅在真正访问导出符号时才加载对应子模块。
+# 原实现在包初始化时 eager 导入全部云依赖，任一 boto3 / supabase 缺失或
+# 环境变量异常都会让整个 sync 包 import 失败；改为按需加载后，未用到的
+# 子模块不会拖垮包初始化。
+import importlib as _importlib
+
+_LAZY_MODULES = {
+    "query_supabase": "sync.stats",
+    "query_r2": "sync.stats",
+    "query_dynamodb": "sync.stats",
+    "get_r2_client": "sync.r2_sync",
+    "get_dynamodb_client": "sync.dynamodb_sync",
+    "get_supabase_client": "sync.supabase_sync",
+}
+
+
+def __getattr__(name):
+    module_name = _LAZY_MODULES.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(_importlib.import_module(module_name), name)
+    globals()[name] = value  # 缓存解析结果，避免重复 import / 属性查找
+    return value
+
 
 __all__ = [
     "query_supabase",

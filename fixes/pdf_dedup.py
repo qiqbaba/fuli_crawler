@@ -36,6 +36,7 @@ import re
 import sys
 import time
 import shutil
+import uuid
 import hashlib
 import sqlite3
 import argparse
@@ -76,10 +77,35 @@ from utils.pdf_utils import parse_filename, to_relative_path  # noqa: E402
 
 logger = get_logger(__name__)
 
-CSV_OUTPUT_DIR = os.environ.get("CSV_OUTPUT_DIR") or (
-    "D:\\" if os.path.exists("D:\\") else os.path.join(PROJECT_ROOT, "cache")
-)
-os.makedirs(CSV_OUTPUT_DIR, exist_ok=True)
+def _resolve_csv_output_dir() -> str:
+    """选择可写 CSV 导出目录：环境变量 > D:\\ > 项目 cache。
+
+    os.makedirs(exist_ok=True) 对已存在目录不校验写权限，因此用临时文件
+    实际写入探测；候选失败即回退，保证只读介质下 import 阶段不崩溃。
+    """
+    fallback = os.path.join(PROJECT_ROOT, "cache")
+    preferred = os.environ.get("CSV_OUTPUT_DIR")
+    candidates = [preferred] if preferred else []
+    if os.path.exists("D:\\"):
+        candidates.append("D:\\")
+    candidates.append(fallback)
+    for candidate in candidates:
+        try:
+            os.makedirs(candidate, exist_ok=True)
+            probe = os.path.join(candidate, f".write_probe_{os.getpid()}")
+            with open(probe, "w", encoding="utf-8"):
+                pass
+            os.remove(probe)
+            return candidate
+        except OSError:
+            continue
+    return fallback
+
+
+try:
+    CSV_OUTPUT_DIR = _resolve_csv_output_dir()
+except Exception:
+    CSV_OUTPUT_DIR = os.path.join(PROJECT_ROOT, "cache")
 
 
 class PDFFileInfo:
@@ -332,17 +358,19 @@ def find_db_pdf_duplicates(conn: sqlite3.Connection, pdf_files: Optional[List[PD
     print(f"[*] 数据库总记录数: {total_records}")
     print(f"[*] 包含 pdf_path 记录数: {total_with_pdf}")
 
-    # 2. 物理存在性核验 (若传入了 pdf_files)，逐条比对找出死链记录
+    # 2. 物理存在性核验：逐条比对找出死链记录
+    # H28: 物理扫描为空时不再跳过比对。若目录配置错误或目录下没有任何 PDF，
+    # 所有非空 pdf_path 记录都应判为 missing，避免「全部物理文件丢失」被假阴性
+    # 报告成「未发现死链」。pdf_files 为空/None 时视为无任何物理文件存在。
     missing_phys_records = []
-    if pdf_files:
-        existing_rel_paths = {fi.rel_path.lower(): fi for fi in pdf_files}
-        cursor.execute("SELECT id, title, pdf_path FROM resources WHERE pdf_path IS NOT NULL AND pdf_path != ''")
-        for r_id, r_title, r_pdf_path in cursor.fetchall():
-            norm_rel = to_relative_path(r_pdf_path).lower()
-            if norm_rel not in existing_rel_paths:
-                missing_phys_records.append((r_id, r_title, r_pdf_path))
+    existing_rel_paths = {fi.rel_path.lower() for fi in (pdf_files or [])}
+    cursor.execute("SELECT id, title, pdf_path FROM resources WHERE pdf_path IS NOT NULL AND pdf_path != ''")
+    for r_id, r_title, r_pdf_path in cursor.fetchall():
+        norm_rel = to_relative_path(r_pdf_path).lower()
+        if norm_rel not in existing_rel_paths:
+            missing_phys_records.append((r_id, r_title, r_pdf_path))
 
-        print(f"[*] 物理文件丢失的数据库死链记录数: {len(missing_phys_records)}")
+    print(f"[*] 物理文件丢失的数据库死链记录数: {len(missing_phys_records)}")
 
     return {
         "total_records": total_records,
@@ -569,11 +597,13 @@ def execute_dedup_plans(
                 if not os.path.exists(dup.path):
                     continue
                 if trash_dir:
-                    # 保留原相对路径结构移入 trash_dir
-                    target_trash = os.path.join(trash_dir, os.path.basename(dup.path))
-                    if os.path.exists(target_trash):
-                        base_n, ext_n = os.path.splitext(os.path.basename(dup.path))
-                        target_trash = os.path.join(trash_dir, f"{base_n}_{int(time.time()*1000)}{ext_n}")
+                    # 同名同毫秒也可能并发碰撞，目标路径直接带 UUID 并二次探测
+                    base_n, ext_n = os.path.splitext(os.path.basename(dup.path))
+                    while True:
+                        unique_name = f"{base_n}_{int(time.time() * 1000)}_{uuid.uuid4().hex}{ext_n}"
+                        target_trash = os.path.join(trash_dir, unique_name)
+                        if not os.path.exists(target_trash):
+                            break
                     shutil.move(dup.path, target_trash)
                 else:
                     os.remove(dup.path)
@@ -778,8 +808,11 @@ def run_pdf_dedup(
     # 1. 扫描物理文件
     pdf_files = scan_all_physical_pdfs(effective_pdf_dir)
     if not pdf_files:
+        # H28: db/all 模式必须继续走死链检测——物理目录为空意味着所有非空
+        # pdf_path 都是死链，直接 return 会把这种严重情况误报为「未发现」。
         print_warning("未找到任何物理 PDF 文件。")
-        return {}
+        if mode not in ("db", "all"):
+            return {}
 
     all_plans: List[DedupActionPlan] = []
 
@@ -984,4 +1017,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

@@ -167,6 +167,10 @@ def run_probes(params: Dict[str, Any]) -> int:
 
     print("[云端诊断] 只读探测开始：不会写入任何云端数据，输出已脱敏", flush=True)
     print(f"[云端诊断] 待检服务: {len(targets)} 个", flush=True)
+    if not targets:
+        # 全不勾选是合法的「无需探测」，返回 0 让 worker 判成功（L10b）
+        print("[云端诊断] 未勾选任何服务，无需探测", flush=True)
+        return 0
 
     succeeded = 0
     for name, probe in targets:
@@ -318,7 +322,7 @@ def _r2_usage(year: str = "") -> Dict[str, Any]:
                 key = str(obj.get("Key", ""))
                 if not key.lower().endswith(".pdf"):
                     continue
-                size = int(obj.get("Size", 0))
+                size = int(obj.get("Size") or 0)
                 total_count += 1
                 total_size += size
                 parts = key.split("/")
@@ -424,6 +428,54 @@ def _r2_client():
     )
 
 
+def _r2_object_candidate(obj: Dict[str, Any]) -> Dict[str, Any]:
+    """构造与 sync/r2_sync.list_all_objects 同口径的清理候选对象。"""
+    return {
+        "key": str(obj.get("Key", "")),
+        "size": int(obj.get("Size", 0) or 0),
+        "last_modified": obj.get("LastModified", ""),
+        "etag": obj.get("ETag", ""),  # H11：预览与正式删除必须按同一 ETag 口径判定
+    }
+
+
+def _cleanup_allowed_roots() -> List[str]:
+    """清理预览本地比对目录的允许根（与任务路径参数白名单口径一致）。"""
+    roots = [
+        config.PROJECT_ROOT,
+        config.get_pdf_base_dir(),
+        os.path.join(config.PROJECT_ROOT, "cache"),
+    ]
+    try:
+        from fixes.db_utils import get_export_dir
+
+        roots.append(get_export_dir())
+    except Exception:
+        roots.append(os.path.join(config.PROJECT_ROOT, "temp_profiles", "fuli_export"))
+    unique: List[str] = []
+    seen = set()
+    for root in roots:
+        try:
+            real = os.path.normcase(os.path.realpath(root))
+        except OSError:
+            continue
+        if real not in seen:
+            seen.add(real)
+            unique.append(real)
+    return unique
+
+
+def _is_cleanup_dir_allowed(raw: str) -> bool:
+    """realpath 后必须落在允许根内，越界目录一律拒绝（M26）。"""
+    real = os.path.normcase(os.path.realpath(raw))
+    for root in _cleanup_allowed_roots():
+        try:
+            if os.path.commonpath([real, root]) == root:
+                return True
+        except (ValueError, OSError):
+            continue
+    return False
+
+
 def cleanup_preview(prefix: str = "pdf/", local_dir: str = "") -> Dict[str, Any]:
     """只读列出待清理对象，并按本地是否有副本分类。
 
@@ -450,7 +502,12 @@ def cleanup_preview(prefix: str = "pdf/", local_dir: str = "") -> Dict[str, Any]
         result["reason"] = f"缺少 {', '.join(missing)}"
         return result
 
-    out_dir = os.path.abspath(local_dir or config.PDF_BASE_DIR)
+    pdf_base_dir = config.get_pdf_base_dir()
+    out_dir = os.path.abspath(local_dir or pdf_base_dir)
+    if not _is_cleanup_dir_allowed(out_dir):
+        result["reason"] = "本地目录不在允许范围内（项目目录 / PDF 目录 / 导出目录 / cache 目录）"
+        result["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 1)
+        return result
     result["local_dir"] = out_dir
     try:
         from sync.r2_sync import classify_delete_candidates
@@ -459,13 +516,12 @@ def cleanup_preview(prefix: str = "pdf/", local_dir: str = "") -> Dict[str, Any]
         paginator = _r2_client().get_paginator("list_objects_v2")
         for page in paginator.paginate(Bucket=config.R2_BUCKET_NAME, Prefix=result["prefix"]):
             for obj in page.get("Contents", []):
-                key = str(obj.get("Key", ""))
                 # 与 CLI 的 list_all_objects + run_delete_flow 保持一致：
                 # 正式清理会处理前缀下所有对象，预览不能再按 .pdf 过滤。
-                candidates.append({"key": key, "size": int(obj.get("Size", 0))})
+                candidates.append(_r2_object_candidate(obj))
 
         have, absent = classify_delete_candidates(
-            candidates, out_dir, [config.PDF_BASE_DIR],
+            candidates, out_dir, [pdf_base_dir],
         )
         result.update({
             "ok": True,

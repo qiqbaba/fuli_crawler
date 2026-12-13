@@ -16,15 +16,27 @@ logger = get_logger(__name__)
 # 代理字典会被验证线程与爬虫线程同时读写，所有统计字段更新必须持有同一把锁。
 PROXY_STATE_LOCK = threading.RLock()
 
+# 评分口径必须与 ProxyPool.report_success / report_failure 完全一致。
+# 旧实现的 "success_count - 3 * fail_count" 是绝对值公式：验证阶段一次失败
+# 就会把历史上累计的高分代理直接重置为低分，且成功上限不一致（Pool 封顶 10），
+# 导致优质代理在验证阶段被误剔除。这里改为增量公式并暴露常量给 ProxyPool 复用。
+PROXY_SCORE_SUCCESS_DELTA = 1.0
+PROXY_SCORE_FAIL_DELTA = -2.5
+PROXY_SCORE_MAX = 10.0
+
 
 def _update_proxy_stats(proxy: Dict, success: bool) -> None:
-    """在共享锁内原子更新代理的成功/失败计数与评分。"""
+    """在共享锁内原子更新代理的成功/失败计数与评分（增量口径，与 ProxyPool 一致）。"""
     with PROXY_STATE_LOCK:
         if success:
             proxy["success_count"] = proxy.get("success_count", 0) + 1
+            proxy["score"] = min(
+                PROXY_SCORE_MAX,
+                proxy.get("score", 0.0) + PROXY_SCORE_SUCCESS_DELTA,
+            )
         else:
             proxy["fail_count"] = proxy.get("fail_count", 0) + 1
-        proxy["score"] = proxy.get("success_count", 0) - 3 * proxy.get("fail_count", 0)
+            proxy["score"] = proxy.get("score", 0.0) + PROXY_SCORE_FAIL_DELTA
 
 # 测试目标URL（用于验证代理是否可用）
 PROXY_TEST_URLS = [
@@ -96,6 +108,12 @@ class ProxyVerifier:
             from config import get_proxy_verify_workers
             max_workers = get_proxy_verify_workers()
 
+        # L6 修复：max_workers <= 0 时原逻辑会启动 0 个 worker 并静默返回空列表，
+        # 这里加下限校验并记录警告，保证至少启动一个 worker。
+        if max_workers <= 0:
+            logger.warning("代理验证并发数 %s 非法，已按最小并发 1 处理", max_workers)
+            max_workers = 1
+
         if post_start_workers is None:
             from config import get_proxy_verify_post_start_workers
             post_start_workers = get_proxy_verify_post_start_workers()
@@ -106,6 +124,10 @@ class ProxyVerifier:
 
         current_test_url = test_url or self.test_url
         current_expected_content = expected_content or self.expected_content
+        # M19：只有调用方明确提供了该 source 专属的 test_url 时，验证通过
+        # 才写入 valid_sources。用默认站点（如百度）验证成功不能证明代理
+        # 能访问目标爬虫站，否则会把打不通目标站的代理标记为该 source 有效。
+        source_eligible_for_marking = bool(source) and bool(test_url)
 
         # 在多协程验证队列开始前，将待校验代理按历史评分 score 降序排序，优先测试表现好的代理。
         # 传进来的通常是 ProxyPool._proxies（跨线程共享列表），不能原地 sort。
@@ -208,14 +230,20 @@ class ProxyVerifier:
                                         if is_valid:
                                             if not stop_event.is_set():
                                                 _update_proxy_stats(proxy, True)
-                                                
+
+                                                # 仅 valid_sources 是跨线程共享状态，留在 PROXY_STATE_LOCK 内更新。
+                                                # working 是本轮验证的局部列表；回调会进入 ProxyPool.self._lock。
+                                                # 若把回调放在 PROXY_STATE_LOCK 内，会与 ProxyPool 中
+                                                # self._lock -> PROXY_STATE_LOCK 的顺序形成死锁，故回调必须在锁外执行。
                                                 with PROXY_STATE_LOCK:
-                                                    if source:
+                                                    if source_eligible_for_marking:
                                                         if "valid_sources" not in proxy or not isinstance(proxy["valid_sources"], set):
                                                             proxy["valid_sources"] = set()
                                                         proxy["valid_sources"].add(source)
-                                                
-                                                working.append(proxy)
+                                                    working.append(proxy)
+
+                                                # H3 修复：回调留在 PROXY_STATE_LOCK 外，
+                                                # 避免与 ProxyPool 的 self._lock -> PROXY_STATE_LOCK 形成反向锁序。
                                                 if on_proxy_valid:
                                                     try:
                                                         on_proxy_valid(proxy)

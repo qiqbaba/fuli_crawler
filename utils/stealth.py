@@ -28,6 +28,27 @@ _STEALTH_JS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ste
 # 缓存已加载的脚本内容，避免重复 IO
 _STEALTH_JS_CACHE: Optional[str] = None
 
+# headless Chromium 默认不暴露 window.chrome，而 stealth.js 第 6 段的补全逻辑
+# 以 `if (window.chrome)` 为前提，整段会被跳过，留下反检测缺口。
+# 在 stealth.js 之前注入此 shim 先创建空对象，让补全逻辑得以执行。
+_CHROME_OBJECT_SHIM = """(() => {
+    try {
+        if (typeof window.chrome === 'undefined') {
+            window.chrome = {};
+        }
+    } catch (_) {}
+})();"""
+
+
+_GENERIC_STEALTH_JS = """(() => {
+    try {
+        Object.defineProperty(navigator, 'webdriver', {
+            get: () => undefined,
+            configurable: true
+        });
+    } catch (_) {}
+})();"""
+
 
 def _load_stealth_js() -> str:
     """从外部 stealth.js 文件加载脚本内容"""
@@ -45,7 +66,12 @@ def _load_stealth_js() -> str:
 
 def get_stealth_script(browser_type: str = "chromium") -> str:
     """获取适用于指定浏览器的 stealth JS 注入脚本"""
-    return _load_stealth_js()
+    browser_type = (browser_type or "chromium").lower()
+    if browser_type == "chromium":
+        return _load_stealth_js()
+    # M9 修复：stealth.js 含 chrome.runtime / CDC 等 Chromium 专属补丁，
+    # 直接注入 Firefox/WebKit 会执行失败；这里按浏览器类型返回通用轻量脚本。
+    return _GENERIC_STEALTH_JS
 
 
 def apply_stealth(context, browser_type: str = "chromium") -> bool:
@@ -64,6 +90,10 @@ def apply_stealth(context, browser_type: str = "chromium") -> bool:
         if not script:
             logger.warning("stealth 脚本为空，跳过注入")
             return False
+        # chromium 下必须先补 window.chrome， stealth.js 才会补全
+        # runtime/webstore/csi/loadTimes 等属性；非 chromium 浏览器保持原样。
+        if browser_type == "chromium":
+            context.add_init_script(_CHROME_OBJECT_SHIM)
         context.add_init_script(script)
         return True
     except Exception as e:
@@ -87,15 +117,19 @@ def get_browser_launch_args(
     Returns:
         list: 启动参数列表
     """
-    args = [
-        "--no-sandbox",
-        "--disable-setuid-sandbox",
-        "--ignore-certificate-errors",
-        "--ignore-certificate-errors-spki-list",
-        "--allow-insecure-localhost",
-    ]
+    browser_type = (browser_type or "chromium").lower()
+    # M9 修复：--no-sandbox 等均为 Chromium 专属参数，只在 chromium 分支追加；
+    # Firefox/WebKit 收到这些 flag 会启动报错，通用分支返回空参数列表。
+    args = []
 
     if browser_type == "chromium":
+        args.extend([
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--ignore-certificate-errors",
+            "--ignore-certificate-errors-spki-list",
+            "--allow-insecure-localhost",
+        ])
         # 注意: 移除 --disable-blink-features=AutomationControlled
         # 该参数本身就是一个公开的自动化标记
         args.extend([

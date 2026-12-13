@@ -93,8 +93,8 @@ def get_row_count(conn: sqlite3.Connection) -> int:
     return cursor.fetchone()[0]
 
 
-def sync_data(db_path: str = None, do_backup: bool = True, delete_cloud: bool = False):
-    """从 Supabase 分页同步数据到本地 SQLite"""
+def sync_data(db_path: str = None, do_backup: bool = True, delete_cloud: bool = False) -> int:
+    """从 Supabase 分页同步数据到本地 SQLite；返回 0 成功、1 失败"""
     db_path = db_path or config.get_db_path()
     print("=" * 60)
     print("       Supabase 云端数据同步与归档（云端 → 本地）")
@@ -119,6 +119,10 @@ def sync_data(db_path: str = None, do_backup: bool = True, delete_cloud: bool = 
     failed_batches = 0
     failed_batch_rows = 0
     synced_ids = []
+    # 拉取失败与终止标志：pull 异常不能与「云端真的没有数据」混为一谈，
+    # 且失败状态下禁止进入云端清理，否则会把未备份记录当作已同步删除。
+    fetch_failed = False
+    sync_aborted = False
 
     # S2 修复：失败批次重试状态。写入失败的批次不再被游标越过，而是把
     # 水位回退到该批起始 id 之前，下一轮重新拉取整批重试（INSERT OR IGNORE
@@ -152,6 +156,7 @@ def sync_data(db_path: str = None, do_backup: bool = True, delete_cloud: bool = 
             )
         except Exception as e:
             print(f"[-] 从云端拉取数据失败: {e}")
+            fetch_failed = True
             break
 
         data_list = resp.data
@@ -265,6 +270,7 @@ def sync_data(db_path: str = None, do_backup: bool = True, delete_cloud: bool = 
                 # 之前（回退状态），下次运行自动重新同步该批及之后的数据。
                 print(f"[-] 严重：批次 [起始 id={fail_key}] 连续失败 {batch_retry_counts[fail_key]} 次，"
                       f"终止同步。游标保留在 id<{fail_key}，下次运行将自动重试该批及后续数据。")
+                sync_aborted = True
                 break
             # 游标回退到失败批之前，下一轮整批重拉重试；重试成功后按成功
             # 路径恢复快照并清除重试状态与计数。
@@ -302,9 +308,14 @@ def sync_data(db_path: str = None, do_backup: bool = True, delete_cloud: bool = 
 
     local_conn.close()
 
+    if fetch_failed or sync_aborted:
+        reason = "云端数据拉取失败" if fetch_failed else "写入失败批次重试耗尽"
+        print(f"[-] {reason}，本次同步未完成；已跳过云端清理，且不会报告「云端无新数据」。")
+        return 1
+
     if total_fetched == 0:
         print("[*] 云端数据库无新数据。")
-        return
+        return 0
 
     # 安全清理云端已同步数据
     should_clear = delete_cloud
@@ -327,25 +338,45 @@ def sync_data(db_path: str = None, do_backup: bool = True, delete_cloud: bool = 
         unique_ids = [rid for rid in dict.fromkeys(synced_ids) if rid is not None]
         if not unique_ids:
             print("[*] 没有成功写入本地的记录，跳过云端清理。")
-            return
+            return 0
 
         step = 1000
         total_batches = (len(unique_ids) + step - 1) // step
+        deleted_total = 0
+        cleanup_failed = False
         print(f"[*] 准备清理云端已成功备份的 {len(unique_ids)} 条记录（共 {total_batches} 批）...")
         for batch_index, start in enumerate(range(0, len(unique_ids), step), 1):
             chunk = unique_ids[start:start + step]
             try:
                 t0 = time.time()
-                sb_client.table(table_name).delete(returning="minimal").in_("id", chunk).execute()
+                # count="exact" 让 PostgREST 由 Content-Range 回传实际删除行数；
+                # 请求条数不等于实际删除数（如记录已被外部删除），旧实现会虚报清理完成。
+                del_resp = (
+                    sb_client.table(table_name)
+                    .delete(count="exact", returning="minimal")
+                    .in_("id", chunk)
+                    .execute()
+                )
                 dur = time.time() - t0
-                print(f"[+] 进度 {batch_index}/{total_batches}: 已清理 {len(chunk)} 条云端记录 (耗时 {dur:.2f} 秒)")
+                batch_deleted = del_resp.count or 0
+                deleted_total += batch_deleted
+                print(f"[+] 进度 {batch_index}/{total_batches}: 实际删除 {batch_deleted}/{len(chunk)} 条云端记录 (耗时 {dur:.2f} 秒)")
             except Exception as e:
+                cleanup_failed = True
                 print(f"[-] 清理第 {batch_index}/{total_batches} 批失败: {e}")
                 print("[!] 清理过程中断，部分数据已保留。")
                 break
-        print("[+] 云端数据库已同步的数据清理完成！")
-    else:
-        print("[*] 跳过云端清理。本地已成功备份并去重合并。")
+        if cleanup_failed:
+            print(f"[!] 云端仅部分清理：请求清理 {len(unique_ids)} 条，实际删除 {deleted_total} 条，剩余记录保留云端。")
+            return 1
+        if deleted_total < len(unique_ids):
+            print(f"[!] 云端部分记录已不存在或未被删除：请求清理 {len(unique_ids)} 条，实际删除 {deleted_total} 条。")
+        else:
+            print(f"[+] 云端数据库已同步的数据清理完成！实际删除 {deleted_total} 条。")
+        return 0
+
+    print("[*] 跳过云端清理。本地已成功备份并去重合并。")
+    return 0
 
 
 def delete_synced_data(db_path: str = None, dry_run: bool = False, limit: int = 0, batch_size: int = 1000):
@@ -406,6 +437,8 @@ def delete_synced_data(db_path: str = None, dry_run: bool = False, limit: int = 
     total_scanned = 0
     verified_ids = []
     unmatched_ids = []
+    scan_complete = True   # M24/B7：扫描是否完整覆盖云端（未被截断/异常中断）
+    scan_truncated = False # 是否因 --limit 提前停止
 
     while True:
         try:
@@ -419,37 +452,54 @@ def delete_synced_data(db_path: str = None, dry_run: bool = False, limit: int = 
             )
         except Exception as e:
             print(f"[-] 从云端读取记录失败: {e}")
+            scan_complete = False
             break
 
         data_list = resp.data
         if not data_list:
             break
 
-        total_scanned += len(data_list)
+        # 只把真正参与比对的记录计入 total_scanned：达到 limit 后本批剩余
+        # 记录既不进入 verified/unmatched，也不计入扫描总数。原实现在截断前
+        # 先累加整批，导致展示的扫描总数大于「已归档 + 未归档」，口径不自洽。
+        processed_in_batch = 0
+        last_processed_id = last_id
         for item in data_list:
+            if limit > 0 and len(verified_ids) >= limit:
+                break
             rid = item.get("id")
             rurl = item.get("url")
             if rurl and rurl in local_urls:
                 verified_ids.append(rid)
             else:
                 unmatched_ids.append(rid)
+            processed_in_batch += 1
+            if rid is not None:
+                last_processed_id = rid
 
-        last_id = data_list[-1]["id"]
+        total_scanned += processed_in_batch
+        last_id = last_processed_id
         print(f"[*] 已比对 {total_scanned:,} 条云端记录 (已归档: {len(verified_ids):,}, 未归档保护: {len(unmatched_ids):,})...")
 
         if limit > 0 and len(verified_ids) >= limit:
             verified_ids = verified_ids[:limit]
-            print(f"[*] 已达到最大处理上限 ({limit:,} 条)，提前停止扫描。")
+            scan_truncated = True
+            scan_complete = False
+            print(f"[*] 已达到最大处理上限 ({limit:,} 条)，提前停止扫描（本次为部分扫描）。")
             break
 
+    # 可疑项修复：云端 id 可能为 None 或重复先规整，避免区间端点计算异常。
+    verified_ids = [rid for rid in dict.fromkeys(verified_ids) if rid is not None]
     verified_count = len(verified_ids)
     unmatched_count = len(unmatched_ids)
 
     print("\n" + "=" * 50)
     print("📊 云端数据比对与安全校验结果:")
-    print(f"  云端扫描总数       : {total_scanned:,} 条")
+    print(f"  云端扫描总数       : {total_scanned:,} 条" + ("（部分扫描，已按 limit 截断）" if scan_truncated else ("（扫描异常中断，非全量）" if not scan_complete else "")))
     print(f"  本地已归档(可清理) : {verified_count:,} 条")
-    print(f"  本地未归档(受保护) : {unmatched_count:,} 条")
+    print(f"  本地未归档(受保护) : {unmatched_count:,} 条" + ("（仅统计已扫描部分）" if not scan_complete else ""))
+    if total_cloud > 0 and not scan_complete:
+        print(f"  [!] 云端实际共 {total_cloud:,} 条，本次仅扫描 {total_scanned:,} 条，未扫描部分不受影响。")
     print("=" * 50 + "\n")
 
     if verified_count == 0:
@@ -475,10 +525,16 @@ def delete_synced_data(db_path: str = None, dry_run: bool = False, limit: int = 
     deleted_count = 0
     t_del_start = time.time()
 
-    # 如果全量匹配且无截断，使用区间批量快速删除
-    if unmatched_count == 0 and verified_count == total_scanned and (limit == 0 or limit >= total_scanned):
-        min_id = verified_ids[0]
-        max_id = verified_ids[-1]
+    # 可疑项修复：区间快速删除隐含「id 全为整数且 [min_id, max_id] 中没有未校验记录」
+    # 的假设。非单调、混合类型或空洞 id 会让区间删除越过未比对的云端记录；
+    # 只有 id 严格连续且数量吻合时才用区间删除，否则退回逐 ID 精确删除。
+    all_int_ids = all(type(rid) is int for rid in verified_ids)
+    min_id = verified_ids[0]
+    max_id = verified_ids[-1]
+    contiguous_range = all_int_ids and verified_count == max_id - min_id + 1
+    if (scan_complete and contiguous_range and unmatched_count == 0
+            and verified_count == total_scanned
+            and (limit == 0 or limit >= total_scanned)):
         step = 5000
         current_start = min_id
         total_batches = (max_id - min_id) // step + 1
@@ -489,11 +545,20 @@ def delete_synced_data(db_path: str = None, dry_run: bool = False, limit: int = 
             current_end = min(current_start + step, max_id + 1)
             try:
                 t0 = time.time()
-                sb_client.table(table_name).delete(returning="minimal").gte("id", current_start).lt("id", current_end).execute()
+                # M24/B6：本地 supabase 2.31.0 / postgrest 2.31.0 的 delete 支持
+                # count="exact"，PostgREST 由 Content-Range 回传精确删除行数。
+                # 配合 returning="minimal" 不回传被删行全部字段，避免大批量
+                # 回传的性能损耗与截断风险；计数取 del_resp.count 实际删除数，
+                # 而非 id 数值跨度（自增 id 有空洞时跨度会虚报）。
+                del_resp = (
+                    sb_client.table(table_name)
+                    .delete(count="exact", returning="minimal")
+                    .gte("id", current_start).lt("id", current_end).execute()
+                )
                 dur = time.time() - t0
-                batch_expected = min(step, max_id - current_start + 1)
-                deleted_count += batch_expected
-                print(f"[+] 进度 {current_batch}/{total_batches}: 已清理 ID 在 [{current_start}, {current_end}) 之间的记录 (耗时 {dur:.2f} 秒)")
+                batch_deleted = del_resp.count or 0
+                deleted_count += batch_deleted
+                print(f"[+] 进度 {current_batch}/{total_batches}: 已清理 ID 在 [{current_start}, {current_end}) 之间的 {batch_deleted} 条记录 (耗时 {dur:.2f} 秒)")
             except Exception as e:
                 print(f"[-] 清理批次 [{current_start}, {current_end}) 失败: {e}")
                 print("[!] 清理过程中断，部分数据已保留。")
@@ -509,10 +574,17 @@ def delete_synced_data(db_path: str = None, dry_run: bool = False, limit: int = 
         for idx, chunk in enumerate(chunks, 1):
             try:
                 t0 = time.time()
-                sb_client.table(table_name).delete(returning="minimal").in_("id", chunk).execute()
+                # M24/B6：同样以 count="exact" 取实际删除行数记账，避免
+                # representation 回传全部被删字段的性能/截断风险。
+                del_resp = (
+                    sb_client.table(table_name)
+                    .delete(count="exact", returning="minimal")
+                    .in_("id", chunk).execute()
+                )
                 dur = time.time() - t0
-                deleted_count += len(chunk)
-                print(f"[+] 进度 {idx}/{total_batches}: 已清理 {len(chunk)} 条记录 (累计: {deleted_count:,}/{verified_count:,}, 耗时 {dur:.2f} 秒)")
+                batch_deleted = del_resp.count or 0
+                deleted_count += batch_deleted
+                print(f"[+] 进度 {idx}/{total_batches}: 已清理 {batch_deleted} 条记录 (累计: {deleted_count:,}/{verified_count:,}, 耗时 {dur:.2f} 秒)")
             except Exception as e:
                 print(f"[-] 清理批次 {idx}/{total_batches} 失败: {e}")
                 print("[!] 清理过程中断，部分数据已保留。")
@@ -556,11 +628,13 @@ def main():
             limit=args.limit
         )
     else:
-        sync_data(
+        code = sync_data(
             db_path=args.db,
             do_backup=not args.no_backup,
             delete_cloud=args.delete_cloud
         )
+        if code:
+            sys.exit(code)
 
 
 if __name__ == "__main__":

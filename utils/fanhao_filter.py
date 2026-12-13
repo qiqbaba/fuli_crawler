@@ -150,12 +150,25 @@ def is_valid_fanhao(fanhao_candidate: str, title: str, is_special_av: bool = Fal
     
     # 1. 明确的 Special AV (如 FC2-PPV-123456, HEYZO-123, 10musume-xxxx, 1pondo-xxxx)
     if is_special_av or SPECIAL_AV_REGEX.fullmatch(fh_upper):
+        # FIX 2.3: 该分支此前无条件 return True，绕过国产/黑名单校验。
+        # 补齐与通用分支一致的国产关键词、国产前缀/黑名单与社交账号上下文检查。
+        if any(kw in lower_title for kw in CHINESE_DOMESTIC_KEYWORDS):
+            return False
+        special_prefix = fh_upper.split('-', 1)[0]
+        # 单字母前缀（如 S-CUTE 的 "S"）在黑名单里是集数标志，不能据此误判 Special AV
+        if len(special_prefix) >= 2 and (
+            special_prefix in CHINESE_DOMESTIC_PREFIXES
+            or special_prefix in BLACKLIST_WORDS
+        ):
+            return False
         # 检查上下文，避免网址后缀误判
         lower_candidate = fanhao_candidate.lower()
         start_pos = lower_title.find(lower_candidate)
         if start_pos != -1:
             after_text = lower_title[start_pos + len(lower_candidate):].strip()
             if after_text.startswith(('.com', '.net', '.org', '.vip', '.cc', '.xyz', '.top', '.me', '.site', '.club', '.tv', '.io')):
+                return False
+            if start_pos > 0 and lower_title[start_pos - 1] in ('@', '＠'):
                 return False
         return True
     

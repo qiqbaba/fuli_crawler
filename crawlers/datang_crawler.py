@@ -9,6 +9,8 @@ class DatangCrawler(DecryptSiteBaseCrawler):
     CATEGORIES = ["guochan", "wuma", "oumei"]
     default_end_page = 50
     default_workers = 8
+    # 历史镜像域名，收敛为类常量避免与实例配置脱节
+    _LEGACY_DOMAINS = ("685835.xyz",)
 
     def __init__(self, db_manager):
         config = CrawlConfig(
@@ -57,7 +59,9 @@ class DatangCrawler(DecryptSiteBaseCrawler):
             title_match = re.search(r"d\(['\"](.*?)['\"]\)", a_str)
             if title_match:
                 encrypted_title = title_match.group(1)
-                title = self.decrypt_title(encrypted_title)
+                # M28a: 解密失败返回密文原串，只有真正解码成功才采用，否则回退 DOM 文本
+                decoded = self.decrypt_title(encrypted_title)
+                title = decoded if decoded and decoded != encrypted_title else a.get_text().strip()
             else:
                 title = a.get_text().strip()
                 
@@ -97,7 +101,7 @@ class DatangCrawler(DecryptSiteBaseCrawler):
 
     def _should_rewrite_url(self, netloc):
         """包含旧域名 685835.xyz 的 URL 重写判断"""
-        return any(d in netloc for d in self.domains) or "685835.xyz" in netloc
+        return any(d in netloc for d in self.domains) or any(d in netloc for d in self._LEGACY_DOMAINS)
 
     def _get_category_map(self):
         return {"guochan": "国产", "wuma": "无码", "oumei": "欧美"}

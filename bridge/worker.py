@@ -20,38 +20,55 @@ from .registry import TOOLS, _is_allowed_path, normalize_params
 builtins.input = lambda *args, **kwargs: "n"
 
 
-def _system_health(params: Dict[str, Any]) -> None:
+def _system_health(params: Dict[str, Any]) -> int:
     import sqlite3
     from contextlib import closing
 
     import config
-    from config import PDF_BASE_DIR, get_db_path, use_r2, use_supabase
+    from config import get_db_path, get_pdf_base_dir, use_r2, use_supabase
 
-    db_path = get_db_path()
     detail = bool(params.get("detail", True))
+    failures = 0
     print("[系统自检] 开始检查本地工作台运行环境")
-    if detail:
-        print(f"数据库路径: {db_path}")
-    print(f"数据库存在: {os.path.exists(db_path)}")
-    if os.path.exists(db_path):
-        with closing(sqlite3.connect(db_path)) as conn:
-            count = conn.execute("SELECT COUNT(*) FROM resources").fetchone()[0]
-        print(f"资源记录数: {count:,}")
-    if detail:
-        print(f"PDF 根目录: {PDF_BASE_DIR}")
-    print(f"PDF 目录存在: {os.path.isdir(PDF_BASE_DIR)}")
-    if os.path.isdir(PDF_BASE_DIR):
-        try:
-            entries = len(os.listdir(PDF_BASE_DIR))
+
+    # DB / PDF / 凭据三类检查独立隔离：单项失败继续其余，按失败数决定退出码（L10a）
+    try:
+        db_path = get_db_path()
+        if detail:
+            print(f"数据库路径: {db_path}")
+        print(f"数据库存在: {os.path.exists(db_path)}")
+        if os.path.exists(db_path):
+            with closing(sqlite3.connect(db_path)) as conn:
+                count = conn.execute("SELECT COUNT(*) FROM resources").fetchone()[0]
+            print(f"资源记录数: {count:,}")
+    except Exception as exc:
+        failures += 1
+        print(f"[失败] 数据库检查异常: {exc}")
+
+    try:
+        pdf_base_dir = get_pdf_base_dir()
+        if detail:
+            print(f"PDF 根目录: {pdf_base_dir}")
+        print(f"PDF 目录存在: {os.path.isdir(pdf_base_dir)}")
+        if os.path.isdir(pdf_base_dir):
+            entries = len(os.listdir(pdf_base_dir))
             print(f"PDF 根目录一级条目: {entries:,}")
-        except OSError as exc:
-            print(f"PDF 目录列举失败: {exc}")
-    print(f"Supabase 凭据: {'已配置' if config.SUPABASE_URL and config.SUPABASE_KEY else '未配置'}")
-    print(f"R2 凭据: {'已配置' if config.R2_ACCESS_KEY_ID and config.R2_SECRET_ACCESS_KEY and config.R2_BUCKET_NAME else '未配置'}")
-    print(f"DynamoDB 凭据: {'已配置' if config.AWS_ACCESS_KEY_ID and config.AWS_SECRET_ACCESS_KEY else '未配置'}")
-    print(f"爬虫云端模式 (use_supabase / use_r2): {use_supabase()} / {use_r2()}")
-    print("[系统自检] 注: 本地模式下 use_* 为 False 属预期，不影响云端工具显式连接")
-    print("[系统自检] 检查完成")
+    except Exception as exc:
+        failures += 1
+        print(f"[失败] PDF 目录检查异常: {exc}")
+
+    try:
+        print(f"Supabase 凭据: {'已配置' if config.SUPABASE_URL and config.SUPABASE_KEY else '未配置'}")
+        print(f"R2 凭据: {'已配置' if config.R2_ACCESS_KEY_ID and config.R2_SECRET_ACCESS_KEY and config.R2_BUCKET_NAME else '未配置'}")
+        print(f"DynamoDB 凭据: {'已配置' if config.AWS_ACCESS_KEY_ID and config.AWS_SECRET_ACCESS_KEY else '未配置'}")
+        print(f"爬虫云端模式 (use_supabase / use_r2): {use_supabase()} / {use_r2()}")
+        print("[系统自检] 注: 本地模式下 use_* 为 False 属预期，不影响云端工具显式连接")
+    except Exception as exc:
+        failures += 1
+        print(f"[失败] 云端凭据检查异常: {exc}")
+
+    print("[系统自检] 检查完成" + (f"，{failures} 项异常" if failures else ""))
+    return failures
 
 
 def _channel_probe(params: Dict[str, Any]) -> None:
@@ -183,7 +200,7 @@ def _orphan_manage(params: Dict[str, Any]) -> None:
     import os
     from types import SimpleNamespace
 
-    from config import PDF_BASE_DIR, get_db_path
+    from config import get_db_path, get_pdf_base_dir
     from fixes import pdf_maintenance
 
     mode = str(params.get("mode", "隔离到根目录"))
@@ -197,7 +214,7 @@ def _orphan_manage(params: Dict[str, Any]) -> None:
     original_input = builtins.input
     builtins.input = lambda *args, **kwargs: ("y" if run else "n")
     try:
-        target(db_path, os.path.abspath(PDF_BASE_DIR), SimpleNamespace(run=run, db=db_path))
+        target(db_path, os.path.abspath(get_pdf_base_dir()), SimpleNamespace(run=run, db=db_path))
     finally:
         builtins.input = original_input
 
@@ -325,8 +342,10 @@ def _export_links(params: Dict[str, Any]) -> int:
 def _run_cloud_probe(params: Dict[str, Any]) -> int:
     from .cloud_probe import run_probes
 
+    selected = any(params.get(key) for key in ("supabase", "r2", "dynamodb"))
     succeeded = run_probes(params)
-    return 0 if succeeded > 0 else 1
+    # 全不勾选是合法的空操作，run_probes 返回 0 不应判为连接失败（L10b）
+    return 0 if not selected or succeeded > 0 else 1
 
 
 RUNNERS = {
@@ -363,7 +382,12 @@ def main() -> int:
     if tool.mode == "module":
         argv = list(tool.command)
         if tool.argv_builder:
-            argv += tool.argv_builder(params)
+            try:
+                argv += tool.argv_builder(params)
+            except ValueError as exc:
+                # 参数校验失败给出明确日志而不是裸 traceback（配合 L11）
+                print(f"[错误] 参数校验失败: {exc}")
+                return 2
         sys.argv = [tool.module, *argv]
         print(f"[任务] 调用: python -m {tool.module} {' '.join(argv)}")
         module = importlib.import_module(tool.module)

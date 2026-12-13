@@ -1,7 +1,11 @@
 import re
 import calendar
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from dateutil.relativedelta import relativedelta
+
+# 全站统一按东八区（UTC+8）计算：UTC 部署若用本地时间，跨零点会把日期算错一天
+_CST = timezone(timedelta(hours=8))
+
 
 def _safe_date(year, month, day):
     """校验年月日是否合法，非法时返回 None"""
@@ -20,7 +24,7 @@ def parse_date(date_str):
     if not date_str:
         return "Unknown_Year", "Unknown_Date"
     
-    now = datetime.now()
+    now = datetime.now(_CST)
     
     # 格式1: YYYY-MM-DD / YYYY/MM/DD / YYYY年MM月DD日
     # 分隔符必须是明确的日期符号；旧实现的 [^\d]+ 会把
@@ -63,15 +67,67 @@ def parse_date(date_str):
         return str(target_date.year), target_date.strftime("%Y-%m-%d")
         
     # 格式4: 刚刚/小时前/分钟前
+    # C2-13：小时/分钟前必须从 now 精确回退，跨年时年份要跟着回退。
     if any(keyword in date_str for keyword in ["刚刚", "小时前", "分钟前"]):
-        return str(now.year), now.strftime("%Y-%m-%d")
+        target_date = now
+        match_hours = re.search(r'(\d+)\s*小时前', date_str)
+        match_minutes = re.search(r'(\d+)\s*分钟前', date_str)
+        if match_hours:
+            target_date = now - timedelta(hours=int(match_hours.group(1)))
+        elif match_minutes:
+            target_date = now - timedelta(minutes=int(match_minutes.group(1)))
+        return str(target_date.year), target_date.strftime("%Y-%m-%d")
         
     # 格式5: MM-DD / MM月DD日 (默认今年)
     # 先剥离 URL，避免路径中的数字段 /05/15 被误匹配为日期。
     # 连字符仅在整个文本就是 MM-DD（可带方括号）时接受，避免把
     # "5-6人参与"/"3-4kg" 之类区间误判为发布日期。
     text_no_url = re.sub(r'https?://[^\s]+', '', date_str)
-    match_short = re.search(r'(?<!\d)(\d{1,2})[/月](\d{1,2})(?:日)?(?!\d)', text_no_url)
+    # 斜杠形式先匹配完整年月日（M/D/YYYY）。YYYY/MM/DD 已由格式1覆盖，
+    # 这里只处理月/日/年顺序，避免 12/25/2020 被截成当年的 12-25 丢失真实年份。
+    match_full_slash = re.search(r'(?<!\d)(\d{1,2})/(\d{1,2})/(\d{4})(?!\d)', text_no_url)
+    if match_full_slash:
+        year_val = int(match_full_slash.group(3))
+        safe_d = _safe_date(
+            year_val,
+            int(match_full_slash.group(1)),
+            int(match_full_slash.group(2)),
+        )
+        if safe_d:
+            return str(year_val), safe_d
+    # L4/C2-8 修复：纯数字「A/B」（如评分 9/10、几分之几）不是日期。
+    # 斜杠形式仍用 re.search/finditer 支持上下文文本，但必须满足以下之一：
+    #   (a) 被 [MM/DD] / 【MM/DD】 方括号包裹；
+    #   (b) B > 12，明确是“日”而非评分分母；
+    #   (c) 文本中存在发布/更新等日期语义关键词。
+    # 同时 A 必须在 1-12，B 必须在 1-31，最终再交给 _safe_date 校验。
+    match_short = None
+    if '/' in text_no_url:
+        date_context_re = re.compile(
+            r'(发布|更新|上传|收录|发行|上映|日期|时间|最后修改|date|published|release|added|posted|updated)',
+            re.I,
+        )
+        has_date_context = bool(date_context_re.search(text_no_url))
+        for m in re.finditer(r'(?<!\d)(\d{1,2})/(\d{1,2})(?!\d)', text_no_url):
+            a_val, b_val = int(m.group(1)), int(m.group(2))
+            if not (1 <= a_val <= 12 and 1 <= b_val <= 31):
+                continue
+            # 属于 M/D/YYYY 或 YYYY/M/D 的一部分时，不能只取前两段当成 MM-DD
+            if re.match(r'/\d{4}(?!\d)', text_no_url[m.end():]):
+                continue
+            if re.search(r'(?<!\d)\d{4}/$', text_no_url[:m.start()]):
+                continue
+            left = text_no_url[:m.start()]
+            right = text_no_url[m.end():]
+            bracketed = (
+                bool(re.search(r'(?:\[|【)\s*$', left))
+                and bool(re.match(r'\s*(?:\]|】)', right))
+            )
+            if bracketed or b_val > 12 or has_date_context:
+                match_short = m
+                break
+    if match_short is None:
+        match_short = re.search(r'(?<!\d)(\d{1,2})月(\d{1,2})(?:日)?(?!\d)', text_no_url)
     if not match_short:
         match_short = re.fullmatch(r'\s*\[?(\d{1,2})-(\d{1,2})\]?\s*', text_no_url)
     if match_short:

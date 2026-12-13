@@ -8,12 +8,14 @@ def setup_console_utf8():
     """
     import sys
     if sys.platform.startswith('win'):
-        if sys.stdout.encoding != 'utf-8':
-            try:
-                sys.stdout.reconfigure(encoding='utf-8')
-                sys.stderr.reconfigure(encoding='utf-8')
-            except AttributeError:
-                pass
+        # L5 修复：pythonw / 重定向场景 sys.stdout / sys.stderr 可能为 None，
+        # C2-3：两者必须各自独立判断，不能把 stderr 的 reconfigure 嵌在 stdout 条件里。
+        for stream in (sys.stdout, sys.stderr):
+            if stream is not None and getattr(stream, 'encoding', None) != 'utf-8':
+                try:
+                    stream.reconfigure(encoding='utf-8')
+                except (AttributeError, ValueError):
+                    pass
 
 
 def ensure_project_root():

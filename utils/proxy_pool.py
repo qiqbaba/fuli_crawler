@@ -14,7 +14,13 @@ from typing import List, Dict, Optional
 
 # 本地导入
 from utils.proxy_fetcher import ProxyFetcher
-from utils.proxy_verifier import ProxyVerifier, PROXY_STATE_LOCK
+from utils.proxy_verifier import (
+    ProxyVerifier,
+    PROXY_STATE_LOCK,
+    PROXY_SCORE_SUCCESS_DELTA,
+    PROXY_SCORE_FAIL_DELTA,
+    PROXY_SCORE_MAX,
+)
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -72,6 +78,24 @@ class ProxyPool:
         # 注册退出钩子，确保程序终止前刷新缓存
         atexit.register(self._save_cache)
         self._register_signal_handlers()
+
+    def _prune_thread_proxy_bindings(self):
+        """清理绑定到已失效代理的线程映射（M1）。
+
+        调用前必须持有 self._lock。按当前 _working_proxies 重建有效 URL 集合，
+        删除已移除/失效代理对应的线程绑定，避免 get_thread_exclusive_proxy
+        把旧代理继续返回给线程。
+        """
+        valid_urls = {
+            f"{p['protocol']}://{p['address']}" for p in self._working_proxies
+        }
+        dead_threads = [
+            tid for tid, url in self._thread_proxy_map.items()
+            if url not in valid_urls
+        ]
+        for tid in dead_threads:
+            del self._thread_proxy_map[tid]
+        return dead_threads
 
     def _cleanup_bak_files(self):
         """清理 temp_profiles 目录下过期的 .bak 备份文件"""
@@ -265,8 +289,19 @@ class ProxyPool:
         """
         conn = None
         # 在锁内取快照，避免落盘过程中其它线程正在替换/排序共享列表造成撕裂读取
+        # M4 修复：valid_sources 是共享 set，report_success/report_failure 持
+        # PROXY_STATE_LOCK 修改它。这里浅拷贝 dict 仍共享 set 引用，后续 join
+        # 与并发 add/discard 会竞态抛 RuntimeError。故在 PROXY_STATE_LOCK 下
+        # 深拷贝该 set，快照与写入均无竞态。
         with self._lock:
-            proxies_snapshot = [dict(p) for p in self._proxies]
+            with PROXY_STATE_LOCK:
+                proxies_snapshot = []
+                for p in self._proxies:
+                    item = dict(p)
+                    vs = item.get("valid_sources")
+                    if isinstance(vs, set):
+                        item["valid_sources"] = set(vs)
+                    proxies_snapshot.append(item)
             working_set = {(w["protocol"], w["address"]) for w in self._working_proxies}
             last_fetch_time = self._last_fetch_time
             last_verify_time = self._last_verify_time
@@ -439,8 +474,39 @@ class ProxyPool:
                 all_proxies[key] = proxy
 
         with self._lock:
-            self._proxies = list(all_proxies.values())
+            new_proxies = list(all_proxies.values())
+            # M8 修复：fetch 耗时期间 report_success/report_failure 可能已更新
+            # 当前池里同 key 对象的评分与 valid_sources；替换前在锁内继承最新状态，
+            # 避免这些更新随旧对象一起丢失。
+            latest_by_key = {
+                f"{p['protocol']}://{p['address']}": p for p in self._proxies
+            }
+            for np in new_proxies:
+                latest = latest_by_key.get(f"{np['protocol']}://{np['address']}")
+                if latest is not None:
+                    np["success_count"] = latest.get("success_count", 0)
+                    np["fail_count"] = latest.get("fail_count", 0)
+                    np["score"] = latest.get("score", 0.0)
+                    np["last_verified"] = latest.get("last_verified", 0.0)
+                    latest_vs = latest.get("valid_sources", set())
+                    np["valid_sources"] = set(latest_vs) if isinstance(latest_vs, set) else set()
+            # M20：按 (protocol, address) 把旧 working 状态映射到新对象，
+            # 使 _working_proxies 与 _proxies 共享同一批 dict，避免
+            # report_success/report_failure 只更新 _proxies 造成状态分裂。
+            old_working_keys = {
+                (w.get("protocol"), w.get("address"))
+                for w in self._working_proxies
+            }
+            new_by_key = {
+                (p.get("protocol"), p.get("address")): p for p in new_proxies
+            }
+            self._proxies = new_proxies
+            self._working_proxies = [
+                new_by_key[key] for key in old_working_keys if key in new_by_key
+            ]
             self._last_fetch_time = now
+            # M1：working 被整体替换后，清理失效的线程代理绑定。
+            self._prune_thread_proxy_bindings()
 
         logger.info("共合并去重得到 %s 个代理IP", len(self._proxies))
         
@@ -481,11 +547,26 @@ class ProxyPool:
         if source and test_url:
             self._source_test_urls[source] = test_url
 
-        # 如果不是强制验证，且上次验证结果在 6 小时以内，且可用代理已经充足
-        if not force and (now - self._last_verify_time) < 21600 and self._working_proxies:
-            if start_threshold is None or len(self._working_proxies) >= target_count:
-                logger.info("使用缓存的验证代理列表（%s 个，上次验证于 %s 分钟前）", len(self._working_proxies), int((now - self._last_verify_time)/60))
-                return len(self._working_proxies)
+        # M19：source 没有专属 test_url 时，用默认站点验证通过不代表
+        # 代理能访问该爬虫站。对 verifier 隐藏 source，避免写入 valid_sources
+        # 污染该 source 的可用池；pool 层仍按 source 合并 working。
+        verifier_source = None
+        if source:
+            if test_url or self._source_test_urls.get(source):
+                verifier_source = source
+            else:
+                logger.warning(
+                    "爬虫源 %s 没有专属 test_url，本次验证不会把通过默认站点的代理标记为对该源有效",
+                    source,
+                )
+
+        # 如果不是强制验证，且上次验证结果在 6 小时以内，且可用代理数量达标
+        # M5 修复：原判断只要求 working 非空（start_threshold 为 None 时甚至不查数量），
+        # 导致代理池长期得不到补足；改为显式检查数量是否达到启动阈值/目标数。
+        required_count = start_threshold or target_count
+        if not force and (now - self._last_verify_time) < 21600 and len(self._working_proxies) >= required_count:
+            logger.info("使用缓存的验证代理列表（%s 个，上次验证于 %s 分钟前）", len(self._working_proxies), int((now - self._last_verify_time)/60))
+            return len(self._working_proxies)
 
         if not self._proxies:
             self.fetch_proxies()
@@ -508,14 +589,31 @@ class ProxyPool:
                     logger.info("已有代理校验线程在运行中，主线程进入等待...")
                 else:
                     if force:
-                        self._working_proxies = []
-                    self._last_verify_time = time.time()
+                        if source:
+                            # H5：后台 force+source 只剔除该 source 的可用代理，
+                            # 不清空其它 source 已验证可用的代理（复用同步分支语义）。
+                            self._working_proxies = [
+                                w for w in self._working_proxies
+                                if source not in (w.get("valid_sources") or set())
+                            ]
+                        else:
+                            self._working_proxies = []
+                        # M1：working 被过滤后清理失效的线程代理绑定。
+                        self._prune_thread_proxy_bindings()
+                    # M6 修复：_last_verify_time 仅在验证实际完成且数量达标后更新，
+                    # 不再于后台验证启动前刷新，避免失败或结果不足时误判为已验证。
                     self._is_verifying = True
+                    # M7 修复：传锁内快照而非共享 self._proxies 引用，
+                    # 避免 fetch_proxies 整体替换列表时 verifier 仍按旧列表回调。
+                    proxies_snapshot = list(self._proxies)
 
                     def bg_verify():
                         try:
                             def on_proxy_valid(proxy):
                                 with self._lock:
+                                    # M7 修复：合并前确认该对象仍属当前池；池已被整体替换时丢弃旧回调。
+                                    if not any(p is proxy for p in self._proxies):
+                                        return
                                     now_ts = time.time()
                                     proxy["last_verified"] = now_ts
                                     proxy_url = f"{proxy['protocol']}://{proxy['address']}"
@@ -525,7 +623,7 @@ class ProxyPool:
                             
                             logger.info("[*] 启动后台代理验证线程，目标数量: %s 个，针对爬虫源: %s", target_count, source or "global")
                             self.verifier.verify_proxies(
-                                proxies=self._proxies,
+                                proxies=proxies_snapshot,
                                 force=force,
                                 max_workers=max_workers,
                                 target_count=target_count,
@@ -534,10 +632,15 @@ class ProxyPool:
                                 test_url=test_url,
                                 expected_content=expected_content,
                                 on_proxy_valid=on_proxy_valid,
-                                source=source
+                                source=verifier_source
                             )
+                            with self._lock:
+                                final_count = len(self._working_proxies)
+                                # M6 修复：仅在验证完成且可用代理达到启动阈值后更新时间。
+                                if final_count >= actual_start_threshold:
+                                    self._last_verify_time = time.time()
                             self._save_cache()
-                            logger.info("[+] 后台代理验证完成，当前可用代理: %s 个", len(self._working_proxies))
+                            logger.info("[+] 后台代理验证完成，当前可用代理: %s 个", final_count)
                         except Exception as ex:
                             logger.error("后台代理验证遇到错误: %s", ex)
                         finally:
@@ -570,8 +673,15 @@ class ProxyPool:
                 return len(self._working_proxies)
         else:
             # 兼容原有的同步阻塞验证逻辑
+            # TOCTOU 修复：把「检查是否已有验证线程」与「置位占坑」合并进同一
+            # 临界区。原实现先读 _is_verifying、释放锁，再重新加锁置 True，
+            # 两个并发同步调用方可能同时通过检查后各自启动一轮验证，同时
+            # sort 共享 _proxies 并互相覆盖 _working_proxies，造成计数丢失
+            # 与可用代理被清空。
             with self._lock:
                 already_verifying = self._is_verifying
+                if not already_verifying:
+                    self._is_verifying = True
             if already_verifying:
                 # 后台冲刺验证线程可能仍在运行（on_start 场景）。此时再启动一轮同步验证，
                 # 两个线程会同时 sort/修改 self._proxies 并互相覆盖 _working_proxies，
@@ -584,8 +694,7 @@ class ProxyPool:
                     time.sleep(0.5)
                 with self._lock:
                     return len(self._working_proxies)
-            with self._lock:
-                self._is_verifying = True
+            # 占坑已在上面的同一临界区内完成，这里直接进入验证。
             try:
                 working = self.verifier.verify_proxies(
                     proxies=self._proxies,
@@ -594,7 +703,7 @@ class ProxyPool:
                     target_count=target_count,
                     test_url=test_url,
                     expected_content=expected_content,
-                    source=source
+                    source=verifier_source
                 )
                 with self._lock:
                     now_ts = time.time()
@@ -615,6 +724,8 @@ class ProxyPool:
                     else:
                         self._working_proxies = working
                     self._last_verify_time = now_ts
+                    # M1：working 被替换后清理绑定到已移除代理的线程记录。
+                    self._prune_thread_proxy_bindings()
                 self._save_cache()
                 return len(working)
             finally:
@@ -673,6 +784,28 @@ class ProxyPool:
             with self._lock:
                 self._is_replenishing = False
 
+    def _start_background_replenish(
+        self, threshold: int, target_count: int, source: Optional[str] = None
+    ):
+        """把代理补给投递到后台守护线程，避免阻塞正在取代理的爬虫线程。
+
+        get_thread_exclusive_proxy / get_random_pool_proxy 原先同步调用
+        check_and_replenish：冷启动时会阻塞取代理线程等待已有补给（最多 30s）
+        乃至完整抓取+验证，且阻塞结束仍可能返回 None。改为后台执行后：
+        已有可用代理时调用方立即走分配逻辑先返回，后续调用自然拿到补给结果；
+        check_and_replenish 内部已用 _is_replenishing 做单飞去重。
+        """
+        with self._lock:
+            if self._is_replenishing:
+                return
+        t = threading.Thread(
+            target=self.check_and_replenish,
+            kwargs={"threshold": threshold, "target_count": target_count, "source": source},
+            name="ProxyReplenish-BgThread",
+            daemon=True,
+        )
+        t.start()
+
     def _should_replenish(self, source: Optional[str] = None, threshold: int = 100,
                           ignore_flags: bool = False) -> bool:
         """在锁内快速判断是否需要触发补给（不执行实际补给）
@@ -690,7 +823,9 @@ class ProxyPool:
             return True
             
         # 2. 如果指定了 source，并且针对该 source 的可用代理少于 30 个，也要补给
-        if source:
+        # H4 修复：无专属 test_url 的 source 无法写入 valid_sources，按 source 计数
+        # 恒为 0 会让补给循环不收敛；此时跳过该判断，由上面的全局 working 数量兜底。
+        if source and source in self._source_test_urls:
             source_count = sum(1 for p in self._working_proxies if source in p.get("valid_sources", set()))
             if source_count < 30:
                 return True
@@ -705,11 +840,12 @@ class ProxyPool:
         """
         current_thread_id = threading.get_ident()
         
-        # 先快速检查是否需要触发补给（在锁外执行，避免阻塞其他线程）
+        # 先快速检查是否需要触发补给；补给一律放后台，不阻塞取代理线程。
+        # 若当前已有可用代理，调用方会直接走下面的分配逻辑立即返回。
         with self._lock:
             need_replenish = self._should_replenish(source, threshold=200)
         if need_replenish:
-            self.check_and_replenish(threshold=200, target_count=1000, source=source)
+            self._start_background_replenish(threshold=200, target_count=1000, source=source)
 
         with self._lock:
             if not self._working_proxies:
@@ -721,9 +857,16 @@ class ProxyPool:
             for tid in dead_threads:
                 del self._thread_proxy_map[tid]
                 
-            # 2. 如果当前线程已经分配了代理，直接返回已分配的，避免频繁切换代理
-            if current_thread_id in self._thread_proxy_map:
-                return self._thread_proxy_map[current_thread_id]
+            # 2. 如果当前线程已分配代理，先校验它仍在可用池中再返回（M1）：
+            #    working 被验证替换后旧绑定可能已失效，必须重新分配。
+            bound_url = self._thread_proxy_map.get(current_thread_id)
+            if bound_url is not None:
+                valid_urls = {
+                    f"{p['protocol']}://{p['address']}" for p in self._working_proxies
+                }
+                if bound_url in valid_urls:
+                    return bound_url
+                del self._thread_proxy_map[current_thread_id]
                 
             # 3. 找出所有正在被活动线程使用的代理
             in_use_proxies = set(self._thread_proxy_map.values())
@@ -786,15 +929,13 @@ class ProxyPool:
         随机从已验证可用的代理池中获取一个代理 IP，不与线程绑定，每次调用都可能不同。
         优先分配当前爬虫 source 验证可用的代理。
         """
-        # 先快速检查是否需要触发补给
+        # 先快速检查是否需要触发补给；补给放后台，避免阻塞其他获取代理的线程。
+        # 冷启动时若池为空会立即返回 None，但后台补给完成后后续调用即可拿到代理，
+        # 不再出现「阻塞 30s 后仍返回 None」的情况。
         with self._lock:
             need_replenish = self._should_replenish(source, threshold=200)
-
-        # 锁外执行补给，避免阻塞其他获取代理的线程。
-        # 必须在判断池为空之前补给：否则冷启动时直接 return None，
-        # 非独占 requests/curl_cffi 路径会永远拿不到代理。
         if need_replenish:
-            self.check_and_replenish(threshold=200, target_count=1000, source=source)
+            self._start_background_replenish(threshold=200, target_count=1000, source=source)
 
         with self._lock:
             if not self._working_proxies:
@@ -892,7 +1033,7 @@ class ProxyPool:
             if p:
                 with PROXY_STATE_LOCK:
                     p["fail_count"] = p.get("fail_count", 0) + 1
-                    p["score"] = p.get("score", 0.0) - 2.5
+                    p["score"] = p.get("score", 0.0) + PROXY_SCORE_FAIL_DELTA
 
                     # 移除此 source 的有效状态
                     if source and isinstance(p.get("valid_sources"), set):
@@ -931,11 +1072,10 @@ class ProxyPool:
             if p:
                 with PROXY_STATE_LOCK:
                     p["success_count"] = p.get("success_count", 0) + 1
-                    p["score"] = min(10.0, p.get("score", 0.0) + 1.0)
+                    p["score"] = min(PROXY_SCORE_MAX, p.get("score", 0.0) + PROXY_SCORE_SUCCESS_DELTA)
                     if source:
                         if "valid_sources" not in p or not isinstance(p["valid_sources"], set):
                             p["valid_sources"] = set()
                         p["valid_sources"].add(source)
 
         self._save_cache_delayed()
-

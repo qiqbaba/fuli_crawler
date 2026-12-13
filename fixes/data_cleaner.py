@@ -115,11 +115,11 @@ def find_dirty_link_records(conn: Any) -> List[Tuple[int, str, str, str]]:
     return changes
 
 
-def sync_supabase_links(changes: List[Tuple[int, str, str, str]]) -> None:
-    """将清洗结果同步到云端 Supabase"""
+def sync_supabase_links(changes: List[Tuple[int, str, str, str]]) -> Tuple[int, int, int]:
+    """将清洗结果同步到云端 Supabase，返回 (成功, 跳过, 失败)。"""
     if not SUPABASE_URL or not SUPABASE_KEY:
         print_warning("未配置 SUPABASE_URL / SUPABASE_KEY，跳过 Supabase 同步。")
-        return
+        return 0, 0, 0
 
     from urllib.parse import urlparse
     from supabase import create_client
@@ -148,14 +148,19 @@ def sync_supabase_links(changes: List[Tuple[int, str, str, str]]) -> None:
             print_error(f"Supabase 更新失败 (url={url[:60]}...): {e}")
         if idx % 200 == 0:
             print_step(f"Supabase 进度: {idx}/{len(changes)} (成功 {success}, 跳过 {skipped}, 失败 {failed})")
-    print_success(f"Supabase 同步完成: 成功 {success} 条, 跳过 {skipped} 条, 失败 {failed} 条")
+    summary = f"成功 {success} 条, 跳过 {skipped} 条, 失败 {failed} 条"
+    if failed:
+        print_warning(f"Supabase 同步存在失败: {summary}")
+    else:
+        print_success(f"Supabase 同步完成: {summary}")
+    return success, skipped, failed
 
 
-def sync_dynamodb_links(changes: List[Tuple[int, str, str, str]]) -> None:
-    """将清洗结果同步到 AWS DynamoDB"""
+def sync_dynamodb_links(changes: List[Tuple[int, str, str, str]]) -> Tuple[int, int, int]:
+    """将清洗结果同步到 AWS DynamoDB，返回 (成功, 跳过, 失败)。"""
     if not AWS_ACCESS_KEY_ID or not AWS_SECRET_ACCESS_KEY:
         print_warning("未配置 AWS 凭证，跳过 DynamoDB 同步。")
-        return
+        return 0, 0, 0
 
     import boto3
     from botocore.exceptions import ClientError
@@ -194,7 +199,12 @@ def sync_dynamodb_links(changes: List[Tuple[int, str, str, str]]) -> None:
             print_error(f"DynamoDB 更新失败 (url={url[:60]}...): {e}")
         if idx % 500 == 0:
             print_step(f"DynamoDB 进度: {idx}/{len(changes)} (成功 {success}, 失败 {failed})")
-    print_success(f"DynamoDB 同步完成: 成功 {success} 条, 跳过 {skipped} 条, 失败 {failed} 条")
+    summary = f"成功 {success} 条, 跳过 {skipped} 条, 失败 {failed} 条"
+    if failed:
+        print_warning(f"DynamoDB 同步存在失败: {summary}")
+    else:
+        print_success(f"DynamoDB 同步完成: {summary}")
+    return success, skipped, failed
 
 
 def run_clean_noise(args) -> None:
@@ -247,33 +257,98 @@ def run_clean_noise(args) -> None:
 
     try:
         backup_db(db_path, prefix_tag="clean_noise")
-    except Exception:
+    except Exception as e:
+        print_error(f"数据库备份失败，已取消清洗写入: {e}")
         conn.close()
         return
 
     cursor = conn.cursor()
-    cursor.executemany(
-        "UPDATE resources SET resource_link = ? WHERE id = ?",
-        [(new_link, row_id) for row_id, url, old_link, new_link in changes],
-    )
-    conn.commit()
-    print_success(f"本地 SQLite 更新完成: {len(changes)} 条记录。")
+    cloud_success = 0
+    cloud_skipped = 0
+    cloud_failed = 0
+    try:
+        cursor.executemany(
+            "UPDATE resources SET resource_link = ? WHERE id = ?",
+            [(new_link, row_id) for row_id, url, old_link, new_link in changes],
+        )
+        conn.commit()
+        print_success(f"本地 SQLite 更新完成: {len(changes)} 条记录。")
 
-    if getattr(args, "sync_supabase", False):
-        sync_supabase_links(changes)
-    if getattr(args, "sync_dynamodb", False):
-        sync_dynamodb_links(changes)
+        # 云端同步失败不改变本地已提交结果，单独计数并在末尾汇总告警
+        if getattr(args, "sync_supabase", False):
+            try:
+                s, k, f = sync_supabase_links(changes)
+                cloud_success += s
+                cloud_skipped += k
+                cloud_failed += f
+            except Exception as e:
+                cloud_failed += len(changes)
+                print_error(f"Supabase 同步异常: {e}")
+        if getattr(args, "sync_dynamodb", False):
+            try:
+                s, k, f = sync_dynamodb_links(changes)
+                cloud_success += s
+                cloud_skipped += k
+                cloud_failed += f
+            except Exception as e:
+                cloud_failed += len(changes)
+                print_error(f"DynamoDB 同步异常: {e}")
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        print_error(f"本地 SQLite 更新失败，已回滚: {e}")
+        return
+    finally:
+        conn.close()
 
-    conn.close()
-    print_success("清洗完成！")
+    if cloud_failed:
+        print_warning(
+            f"本地 SQLite 更新完成，但云端同步存在失败：成功 {cloud_success} 条，"
+            f"跳过 {cloud_skipped} 条，失败 {cloud_failed} 条；请按错误日志补偿后再确认整体完成。"
+        )
+    else:
+        print_success("清洗完成！")
 
 
 # ===================================================================
 # 2. replace-domain: 批量替换 URL 域名或子串
 # ===================================================================
 
+def _replace_url_netloc_only(url: str, old_val: str, new_val: str) -> str:
+    """只替换 URL 的 netloc/host，path、query、fragment 保持原样。"""
+    from urllib.parse import urlsplit, urlunsplit
+
+    if not url or not old_val or not new_val:
+        return url
+    try:
+        parts = urlsplit(url)
+        old_parts = urlsplit(old_val)
+    except ValueError:
+        return url
+    if not parts.netloc:
+        return url
+
+    old_hostport = old_parts.netloc or old_parts.path
+    old_host = old_hostport.rsplit("@", 1)[-1].split(":", 1)[0].lower()
+    netloc = parts.netloc
+    host_start = netloc.rfind("@") + 1
+    curr_hostport = netloc[host_start:]
+    curr_host = curr_hostport.split(":", 1)[0].lower()
+    if not old_host or curr_host != old_host:
+        return url
+
+    new_hostport = urlsplit(new_val).netloc or urlsplit(new_val).path or new_val
+    if (":" not in new_hostport or new_hostport.startswith("[")) and ":" in curr_hostport and not curr_hostport.startswith("["):
+        # old URL 带端口时保留端口，避免出现 http://host:8080 变成 http://host 的语义漂移
+        new_hostport = f"{new_hostport}:{curr_hostport.split(':', 1)[1]}"
+    new_netloc = netloc[:host_start] + new_hostport
+    return urlunsplit((parts.scheme, new_netloc, parts.path, parts.query, parts.fragment))
+
+
 def run_replace_domain(args) -> None:
-    """批量替换 URL 中的指定域名或子串"""
+    """批量替换 URL 中的指定域名（仅 netloc）"""
     db_path = get_db_path(getattr(args, "db", None))
     old_val = getattr(args, "old", None) or "dyh.393659.xyz"
     new_val = getattr(args, "new", None) or "dtn.628563.xyz"
@@ -292,8 +367,13 @@ def run_replace_domain(args) -> None:
     conn = get_connection(db_path)
     cursor = conn.cursor()
     cursor.execute("SELECT id, url FROM resources WHERE url LIKE ?", (f"%{old_val}%",))
-    rows = cursor.fetchall()
-    print_step(f"找到 {len(rows)} 条包含 '{old_val}' 的记录:")
+    raw_rows = cursor.fetchall()
+    # LIKE 只做粗筛，真正纳入计划的必须是 netloc 命中且替换后 URL 发生变化
+    rows = [
+        (r_id, url) for r_id, url in raw_rows
+        if url and _replace_url_netloc_only(url, old_val, new_val) != url
+    ]
+    print_step(f"找到 {len(rows)} 条 netloc 命中 '{old_val}' 的记录（粗筛 {len(raw_rows)} 条）:")
 
     if not rows:
         print_success("没有需要替换的记录。")
@@ -301,7 +381,7 @@ def run_replace_domain(args) -> None:
         return
 
     for r_id, url in rows[:10]:
-        print(f"  ID={r_id}: {url} -> {url.replace(old_val, new_val)}")
+        print(f"  ID={r_id}: {url} -> {_replace_url_netloc_only(url, old_val, new_val)}")
     if len(rows) > 10:
         print(f"  ... 以及其他 {len(rows) - 10} 条记录")
 
@@ -316,7 +396,7 @@ def run_replace_domain(args) -> None:
     updated_count = 0
     conflict_count = 0
     for row_id, old_url in rows:
-        new_url = old_url.replace(old_val, new_val)
+        new_url = _replace_url_netloc_only(old_url, old_val, new_val)
         if new_url == old_url:
             continue
         try:
@@ -414,7 +494,12 @@ def upgrade_single_database(db_path: str, is_run: bool = True) -> bool:
             cursor.execute(copy_sql)
             cursor.execute("DROP TABLE resources")
             cursor.execute("ALTER TABLE resources_new RENAME TO resources")
-            cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_resource_url ON resources(url)")
+            # H25: 迁移分支与非迁移分支一致，url 已有重复值时只警告跳过，
+            # 不让整次字段迁移因唯一索引冲突而回滚
+            try:
+                cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_resource_url ON resources(url)")
+            except sqlite3.IntegrityError:
+                print_warning("resources.url 存在重复值，已跳过唯一索引创建")
             conn.commit()
             print_success("成功迁移表结构并对齐目标字段！")
         else:
@@ -563,7 +648,10 @@ def _save_darklyn_results() -> None:
 
 
 def _darklyn_query(h: str, timeout: int = 40) -> Tuple[Optional[int], str]:
-    import requests
+    try:
+        import requests
+    except Exception:
+        return None, "error"
     try:
         r = requests.post(DARKLYN_API, json={"magnet_uri": "magnet:?xt=urn:btih:" + h}, timeout=timeout)
         if r.status_code != 200:
@@ -577,19 +665,30 @@ def _darklyn_query(h: str, timeout: int = 40) -> Tuple[Optional[int], str]:
         return int(size), "ok"
     except requests.RequestException:
         return None, "network"
+    except Exception:
+        # H26: JSON 解析失败、int(size) 类型错误等一律归一为 error，
+        # 绝不让查询异常逃出 worker，否则 done 计数与结果落盘都会丢失
+        return None, "error"
 
 
 def _darklyn_worker(h: str) -> None:
     global _darklyn_done
     t0 = time.time()
-    size, status = _darklyn_query(h)
-    if size is None and status == "network":
-        time.sleep(3)
+    try:
         size, status = _darklyn_query(h)
-    with _darklyn_lock:
-        _darklyn_results[h] = {"size": size, "status": status}
-        _darklyn_done += 1
-        n = _darklyn_done
+        # H26: 网络抖动与解析/类型异常都重试一次，避免 done 提前落盘成失败
+        if size is None and status in ("network", "error"):
+            time.sleep(3)
+            size, status = _darklyn_query(h)
+    except Exception as e:
+        # H26: 即使出现未预料的异常，也必须保证结果落盘与 done 递增
+        _darklyn_log(f"worker 异常 {h[:12]}: {e}", prefix="error")
+        size, status = None, "error"
+    finally:
+        with _darklyn_lock:
+            _darklyn_results[h] = {"size": size, "status": status}
+            _darklyn_done += 1
+            n = _darklyn_done
     elapsed = time.time() - t0
     if size:
         _darklyn_log(f"[{n}/{_darklyn_total}] {h[:12]} OK {size} ({elapsed:.0f}s)")
@@ -667,6 +766,12 @@ def _darklyn_apply_to_db(db_path: str) -> int:
             updates.append((str(v["size"]), rid))
 
     if updates:
+        try:
+            backup_db(db_path, prefix_tag="fetch_sizes")
+        except Exception as e:
+            print_error(f"数据库备份失败，已取消 fetch-sizes 写库: {e}")
+            conn.close()
+            return 0
         cur.executemany("UPDATE resources SET size = ? WHERE id = ?", updates)
         conn.commit()
         print_success(f"已更新数据库 {len(updates)} 行")
@@ -705,7 +810,15 @@ def _darklyn_is_recovered(failed_hashes: List[str], probe_count: int = 3) -> boo
     return ok_count >= threshold
 
 
-def _darklyn_run_watchdog(db_path: str, concurrency: int = 3, interval: int = 600, limit: int = 0) -> None:
+def _darklyn_run_watchdog(
+    db_path: str,
+    concurrency: int = 3,
+    interval: int = 600,
+    limit: int = 0,
+    apply_db: bool = True,
+    dry_run: bool = False,
+) -> None:
+    # H2: dry-run / 非写库模式下抓取结果只落结果文件，绝不写回数据库
     _darklyn_log("看门狗启动，准备检查待处理/失败列表...", prefix="watchdog")
     d = _load_darklyn_existing()
     failed = [h for h, v in d.items() if not v.get("size")]
@@ -734,9 +847,12 @@ def _darklyn_run_watchdog(db_path: str, concurrency: int = 3, interval: int = 60
             if _darklyn_is_recovered(failed):
                 _darklyn_log(f"检测到服务已恢复(第 {round_idx} 轮), 开始执行抓取 (并发 {concurrency}) ...", prefix="watchdog")
                 _darklyn_run_fetch(db_path=db_path, limit=limit, concurrency=concurrency, retry=True)
-                _darklyn_log("抓取完成，开始写回数据库 ...", prefix="watchdog")
-                _darklyn_apply_to_db(db_path=db_path)
-                _darklyn_log("写库完成, 看门狗任务结束退出", prefix="watchdog")
+                if apply_db and not dry_run:
+                    _darklyn_log("抓取完成，开始写回数据库 ...", prefix="watchdog")
+                    _darklyn_apply_to_db(db_path=db_path)
+                    _darklyn_log("写库完成, 看门狗任务结束退出", prefix="watchdog")
+                else:
+                    _darklyn_log("抓取完成，但当前为 dry-run 预览模式，仅落盘结果文件、不写数据库", prefix="watchdog")
                 return
             if round_idx >= max_rounds:
                 _darklyn_log(f"服务未恢复，已达最大探测轮次 {max_rounds}，安全退出", prefix="watchdog")
@@ -765,8 +881,17 @@ def run_fetch_sizes(args) -> None:
     interval = getattr(args, "interval", 600)
 
     if watch:
-        _darklyn_run_watchdog(db_path=db_path, concurrency=concurrency, interval=interval, limit=limit)
-    elif getattr(args, "apply", False) and not getattr(args, "run", False) and not retry and limit == 0:
+        # H2: 把写库开关与 dry_run 透传给看门狗，避免 --dry-run 在服务恢复后真实写库
+        dry_run = bool(getattr(args, "dry_run", False))
+        _darklyn_run_watchdog(
+            db_path=db_path,
+            concurrency=concurrency,
+            interval=interval,
+            limit=limit,
+            apply_db=apply_db,
+            dry_run=dry_run,
+        )
+    elif apply_db and not getattr(args, "run", False) and not retry and limit == 0:
         # 仅显式 --apply（只写回已有结果）才走快捷路径。
         # --run 的帮助语义是“执行抓取并写回数据库”，旧实现会误判为只写库，导致一条都不抓。
         _darklyn_apply_to_db(db_path=db_path)
@@ -823,6 +948,13 @@ def run_fetch_empty_links(args) -> None:
         for idx, (db_id, url, title) in enumerate(records[:10], 1):
             print(f"  {idx:3d}. ID={db_id}  title={(title or '')[:40]}  url={url}")
         print_step(f"共 {len(records)} 条记录待重新抓取。若确认执行，请附加 --run 或 -y 参数。")
+        conn.close()
+        return
+
+    try:
+        backup_db(db_path, prefix_tag="fetch_empty_links")
+    except Exception as e:
+        print_error(f"数据库备份失败，已取消空链接回填: {e}")
         conn.close()
         return
 
@@ -939,7 +1071,14 @@ def interactive_menu():
             print("  3. 启动看门狗守护模式 (检测到服务恢复后自动抓取并入库)")
             sub_c = input("  请选择模式 [1-3] (默认 1): ").strip() or "1"
             limit_str = input("  限制处理条数 (0 为全部, 默认 50): ").strip() or "50"
-            setattr(args, "limit", int(limit_str))
+            try:
+                limit_value = int(limit_str)
+                if limit_value < 0:
+                    raise ValueError("条数不能为负数")
+            except ValueError:
+                print_warning(f"无效的限制条数: {limit_str!r}，已使用默认值 50。")
+                limit_value = 50
+            setattr(args, "limit", limit_value)
             setattr(args, "concurrency", 3)
             setattr(args, "retry", False)
             setattr(args, "interval", 600)
@@ -1030,4 +1169,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

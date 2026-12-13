@@ -91,7 +91,9 @@ def records(
 
 
 @app.delete("/api/records/{record_id}")
-def delete_record(record_id: str, pdf_path: str = "") -> Dict[str, Any]:
+def delete_record(record_id: str, http_request: Request, pdf_path: str = "") -> Dict[str, Any]:
+    # 删除记录会写库并可能删除本地 PDF，与任务接口保持同样的本机来源校验（M21）
+    _require_local_request(http_request)
     return db.delete_record(record_id, pdf_path)
 
 
@@ -111,8 +113,10 @@ class RevealRequest(BaseModel):
 
 
 @app.post("/api/reveal")
-def reveal(request: RevealRequest) -> Dict[str, Any]:
+def reveal(request: RevealRequest, http_request: Request) -> Dict[str, Any]:
     """在系统资源管理器中定位本地 PDF 或工作台产物文件 / 目录。"""
+    # reveal 会在用户桌面弹出文件管理器，非本机调用同样拒绝（M21）
+    _require_local_request(http_request)
     real_path = thumbs.resolve_for_request(request.path)
     if not real_path:
         real_path = artifacts.resolve_for_request(request.path)
@@ -237,6 +241,16 @@ class JobRequest(BaseModel):
     params: Dict[str, Any] = Field(default_factory=dict)
 
 
+def _require_local_request(http_request: Request) -> None:
+    """任务接口可触发文件写盘/数据库维护，仅允许本机客户端调用。
+
+    开发期 Vite 代理 / 远端恶意请求一律拒绝，保持简单不引入 token。
+    """
+    client_host = (http_request.client.host or "").lower() if http_request.client else ""
+    if client_host not in ("127.0.0.1", "localhost", "::1"):
+        raise HTTPException(status_code=403, detail="任务接口仅允许本机调用")
+
+
 @app.get("/api/tools")
 def tools() -> Dict[str, Any]:
     return {"tools": tool_catalog(), "max_concurrent": jobs.MAX_CONCURRENT}
@@ -244,11 +258,7 @@ def tools() -> Dict[str, Any]:
 
 @app.post("/api/jobs", status_code=201)
 def create_job(request: JobRequest, http_request: Request) -> Dict[str, Any]:
-    # 任务可触发文件写盘/数据库维护，必须只允许本机客户端调用；
-    # 开发期 Vite 代理 / 远端恶意请求一律拒绝，保持简单不引入 token。
-    client_host = (http_request.client.host or "").lower() if http_request.client else ""
-    if client_host not in ("127.0.0.1", "localhost", "::1"):
-        raise HTTPException(status_code=403, detail="任务接口仅允许本机调用")
+    _require_local_request(http_request)
     try:
         job = jobs.create_job(request.tool_id, request.params)
     except KeyError as exc:
@@ -289,7 +299,9 @@ def job_stream(job_id: str) -> StreamingResponse:
 
 
 @app.post("/api/jobs/{job_id}/cancel")
-def cancel_job(job_id: str) -> Dict[str, Any]:
+def cancel_job(job_id: str, http_request: Request) -> Dict[str, Any]:
+    # 取消任务同样会改变后端任务状态，与 create_job 保持一致的来源校验。
+    _require_local_request(http_request)
     job = jobs.cancel_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="任务不存在")

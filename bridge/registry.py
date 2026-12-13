@@ -14,7 +14,7 @@ import os
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Tuple
 
-from config import PROJECT_ROOT, PDF_BASE_DIR, get_db_path
+from config import PROJECT_ROOT, get_db_path, get_pdf_base_dir
 
 
 @dataclass(frozen=True)
@@ -79,7 +79,7 @@ def _allowed_path_roots() -> List[str]:
     导出目录依赖 fixes.db_utils 的惰性导入（避免导入期副作用），因此每次
     校验时重新解析而非模块级常量。
     """
-    roots = [PROJECT_ROOT, PDF_BASE_DIR, os.path.join(PROJECT_ROOT, "cache")]
+    roots = [PROJECT_ROOT, get_pdf_base_dir(), os.path.join(PROJECT_ROOT, "cache")]
     try:
         from fixes.db_utils import get_export_dir
 
@@ -272,7 +272,8 @@ def _cloud_stats_argv(p: Dict[str, Any]) -> List[str]:
         if p.get(key):
             argv.append(flag)
     if not argv:
-        argv = ["--supabase", "--r2", "--dynamodb"]
+        # 旧实现全 false 时静默改成全查，与用户勾选相反；交给 worker 打印明确提示（L11）
+        raise ValueError("未选择服务：请至少勾选一个要查询的云服务（Supabase / R2 / DynamoDB）")
     year = str(p.get("year") or "").strip()
     if year:
         argv += ["--year", year]

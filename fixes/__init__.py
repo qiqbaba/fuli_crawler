@@ -36,6 +36,10 @@
 无条件 import 全部子模块，导致 `python -m fixes.xxx` 触发
 "found in sys.modules after import of package 'fixes'" 的 RuntimeWarning，
 并在仅仅导入 fixes.db_utils 时也执行各脚本的模块级目录创建等副作用。
+
+惰性加载仅对 `import fixes` 或 `from fixes import 具体符号` 生效；`from fixes import *`
+会按 __all__ 逐个触发 __getattr__，等价于一次性导入全部子模块，星号导入场景下惰性失效，
+请避免在需要惰性加载的入口使用星号导入。
 """
 
 _LAZY_EXPORTS = {

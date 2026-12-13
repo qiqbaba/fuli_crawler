@@ -62,6 +62,8 @@ import sqlite3
 import argparse
 import random
 import time
+import shutil
+import uuid
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import defaultdict
@@ -106,6 +108,56 @@ setup_fixes_module()
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROGRESS_FILE = os.path.join(PROJECT_ROOT, "logs", "pdf_redownload_progress.json")
+
+
+def _backup_pdf_file(src_path: str, tag: str, rel_hint: str = "") -> str:
+    """在覆盖/移动 PDF 前留存隔离副本，返回副本绝对路径。"""
+    if not os.path.isfile(src_path):
+        raise FileNotFoundError(f"待备份 PDF 不存在: {src_path}")
+    backup_root = os.path.join(PROJECT_ROOT, "cache", "pdf_maintenance_backup", tag)
+    os.makedirs(backup_root, exist_ok=True)
+    hint = (rel_hint or os.path.basename(src_path)).replace("\\", "/")
+    hint = re.sub(r'[<>:"|?*]', "_", hint).lstrip("/") or os.path.basename(src_path)
+    target = os.path.join(backup_root, f"{hint}.{uuid.uuid4().hex}.bak")
+    shutil.copy2(src_path, target)
+    return target
+
+
+def _plan_unique_path(target_dir: str, base_name: str, reserved: set = None) -> str:
+    """纯路径探测：按 generate_unique_path 的命名规则返回首个未占用候选路径。
+
+    H1: dry-run / 预览阶段绝不能调用 generate_unique_path（它会用
+    O_CREAT|O_EXCL 真实创建 0 字节占位文件，污染目录且让后续 rename 失败）。
+    本函数只做 exists 探测，并用 reserved 集合记住同一批次已规划的名字，
+    保证零文件副作用，同时让预览与正式执行的命名口径一致。
+    """
+    name, ext = os.path.splitext(base_name)
+    candidate = base_name
+    counter = 1
+    while True:
+        target_path = os.path.join(target_dir, candidate)
+        key = os.path.normcase(os.path.abspath(target_path))
+        if (not os.path.exists(target_path)) and (reserved is None or key not in reserved):
+            if reserved is not None:
+                reserved.add(key)
+            return target_path
+        candidate = f"{name}_{counter}{ext}"
+        counter += 1
+
+
+def _materialize_move_plan(planned_dst_path: str) -> str:
+    """do_run 阶段原子抢占计划目标名，返回实际落盘路径。
+
+    generate_unique_path 会创建 0 字节占位文件保证并发唯一，调用方随后必须用
+    os.replace 把源 PDF 覆盖到该路径（os.rename 在 Windows 下会因目标已存在而
+    失败）。若实际名字与预览不同，DB 更新须使用这里返回的实际 basename，避免
+    数据库指向预览名。
+    """
+    dst_dir = os.path.dirname(planned_dst_path)
+    if dst_dir and not os.path.exists(dst_dir):
+        os.makedirs(dst_dir, exist_ok=True)
+    return generate_unique_path(dst_dir, os.path.basename(planned_dst_path))
+
 
 date_regex = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -193,7 +245,8 @@ def infer_source(source, url="", pdf_path="", title=""):
             return "madou"
         if "torrent/" in url:
             return "jingpin_toupai"
-    return "datang"
+    # M12: 无任何线索时不得硬编码 datang（会套用错误站点渲染配置）
+    return "unknown"
 
 
 def extract_domains_from_text(content: str, pattern: str = r'([a-z0-9]{2,10}\.\d{5,7}\.[a-z]{2,4})') -> list:
@@ -222,16 +275,34 @@ def extract_domains_from_text(content: str, pattern: str = r'([a-z0-9]{2,10}\.\d
     return list(found)
 
 
+DOMAIN_CACHE_TTL = 24 * 3600  # M11: 域名缓存有效期（秒）
+
+def _valid_domain(d) -> bool:
+    """M11: 域名格式粗校验，过滤 base64 解码产生的噪声"""
+    if not isinstance(d, str):
+        return False
+    d = d.strip().lower()
+    if not (4 <= len(d) <= 253) or " " in d or "/" in d:
+        return False
+    parts = d.split(".")
+    return len(parts) >= 2 and all(p and p.isalnum() or (p and "-" in p) for p in parts)
+
 def load_cached_domains(source: str) -> list:
-    """从本地缓存加载有效域名列表"""
+    """从本地缓存加载有效域名列表（带 TTL，兼容旧 list 格式）"""
     cache_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cache")
     cache_path = os.path.join(cache_dir, f"{source}_domains.json")
     if os.path.exists(cache_path):
         try:
             with open(cache_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            # 新格式: {"ts": <unix秒>, "domains": [...]}
+            if isinstance(data, dict) and "domains" in data:
+                ts = data.get("ts", 0)
+                if time.time() - ts > DOMAIN_CACHE_TTL:
+                    return []  # 过期，强制重新拉取
+                data = data["domains"]
             if isinstance(data, list):
-                return data
+                return [d for d in data if _valid_domain(d)]
         except Exception:
             pass
     return []
@@ -243,9 +314,10 @@ def save_cached_domains(source: str, domains: list):
     os.makedirs(cache_dir, exist_ok=True)
     cache_path = os.path.join(cache_dir, f"{source}_domains.json")
     try:
-        to_save = list(dict.fromkeys(domains))
+        # M11: 写入前格式校验 + 记录时间戳，避免 403 噪声域名永久污染缓存
+        to_save = list(dict.fromkeys(d for d in domains if _valid_domain(d)))
         with open(cache_path, "w", encoding="utf-8") as f:
-            json.dump(to_save, f, ensure_ascii=False, indent=2)
+            json.dump({"ts": time.time(), "domains": to_save}, f, ensure_ascii=False, indent=2)
     except Exception as e:
         print(f"[-] 保存域名缓存失败: {e}")
 
@@ -604,6 +676,7 @@ def run_fix_names_and_paths(args):
     stats = {"success": 0, "conflict": 0, "not_found": 0,
              "still_unknown_date": 0, "invalid_date_format": 0, "error": 0}
     move_plans = []
+    plan_reserved = set()  # H1: 预览阶段记录已规划的目标名，纯探测避免互相撞名
 
     print("[*] 正在分析文件匹配关系...")
     # 先为数据库已有的 pdf_path 建立 basename 索引：Unknown_Year 下的物理文件
@@ -649,7 +722,8 @@ def run_fix_names_and_paths(args):
             if len(like_rows) == 1:
                 matched_rows = [(like_rows[0][0], like_rows[0][1], like_rows[0][2], like_rows[0][3])]
             elif len(like_rows) > 1:
-                valid_like_rows = [r for r in like_rows if r[1] != 'Unknown_Date' and date_regex.match(r[1])]
+                # M10: publish_time 允许 NULL，date_regex.match(None) 会抛 TypeError 终止命令
+                valid_like_rows = [r for r in like_rows if r[1] and r[1] != 'Unknown_Date' and date_regex.match(r[1])]
                 if len(valid_like_rows) == 1:
                     matched_rows = [(valid_like_rows[0][0], valid_like_rows[0][1], valid_like_rows[0][2], valid_like_rows[0][3])]
 
@@ -687,7 +761,12 @@ def run_fix_names_and_paths(args):
             if db_pdf and os.path.basename(db_pdf).lower() == filename.lower():
                 matched_ids.append(r[0])
         if not matched_ids and len(matched_rows) == 1:
-            matched_ids = [matched_rows[0][0]]
+            # M9: 唯一命中记录若 pdf_path 已指向另一份真实存在的文件，
+            # 不得把磁盘副本判归该记录，否则正主文件失联变孤儿。
+            _only = matched_rows[0]
+            _db_pdf = (_only[3] or "").replace("\\", "/")
+            if not (_db_pdf and _pdf_file_exists(_db_pdf)):
+                matched_ids = [_only[0]]
         if not matched_ids:
             print(f"[WARN] 文件 {filename} 命中 {len(matched_rows)} 条同标题记录且无法确定归属，跳过移动以避免数据库断链")
             stats["error"] += 1
@@ -709,9 +788,9 @@ def run_fix_names_and_paths(args):
         new_filename = f"{matched_date}_{file_title_part}{suffix}.pdf"
         src_path = os.path.join(unknown_year_dir, filename)
         dst_dir = os.path.join(pdf_base, year)
-        # 目标已存在时必须生成唯一文件名，避免 POSIX 下 os.rename 静默覆盖既有 PDF
-        dst_path = generate_unique_path(dst_dir, new_filename)
-        move_plans.append((src_path, dst_path, matched_ids, os.path.basename(dst_path), matched_date))
+        # H1: 预览阶段只做纯路径探测，绝不调用会创建占位文件的 generate_unique_path
+        planned_dst = _plan_unique_path(dst_dir, new_filename, plan_reserved)
+        move_plans.append((src_path, planned_dst, matched_ids, os.path.basename(planned_dst), matched_date))
         if args.verbose:
             print(f"[PLAN] {filename} -> {year}/{new_filename} (ID: {matched_ids})")
 
@@ -735,30 +814,57 @@ def run_fix_names_and_paths(args):
             return
 
     if do_run:
-        if move_plans:
-            backup_db(db_path, prefix_tag="fix_names")
+        # Phase1 与 Phase2 可能连续写库，必须在任何物理移动/UPDATE 前只创建一份完整快照
+        backup_db(db_path, prefix_tag="fix_names_paths")
         print("[*] 开始执行物理移动和数据库更新...")
         success_moved = 0
-        for src_path, dst_path, matched_ids, new_filename, matched_date in move_plans:
+        for src_path, planned_dst, matched_ids, planned_filename, matched_date in move_plans:
+            # 先只做物理移动；DB 更新单独包裹，失败时把文件移回原位，避免死链
+            dst_path = None
             try:
-                dst_dir = os.path.dirname(dst_path)
-                if not os.path.exists(dst_dir):
-                    os.makedirs(dst_dir, exist_ok=True)
-                os.rename(src_path, dst_path)
-                # 统一写回相对路径（pdf/年份/文件名.pdf），与爬虫入库格式保持一致
+                # H1: 仅在正式执行阶段才原子抢占唯一目标名（生成占位文件），
+                # 并用 os.replace 覆盖占位文件，避免 Windows 下 rename 因目标已存在而失败
+                dst_path = _materialize_move_plan(planned_dst)
+                os.replace(src_path, dst_path)
+            except Exception as e:
+                print(f"[-] 移动文件失败 {os.path.basename(src_path)}: {e}")
+                if dst_path and os.path.isfile(dst_path) and os.path.getsize(dst_path) == 0:
+                    try:
+                        os.remove(dst_path)
+                    except OSError:
+                        pass
+                stats["error"] += 1
+                continue
+
+            try:
+                # 文件已移动，to_relative_path 若抛异常也必须走下方回退路径
                 new_pdf_path = to_relative_path(dst_path)
+                affected = 0
                 if matched_ids:
                     id_placeholders = ",".join("?" for _ in matched_ids)
                     cursor.execute(
                         f"UPDATE resources SET pdf_path = ? WHERE id IN ({id_placeholders})",
                         [new_pdf_path] + matched_ids)
+                    affected = cursor.rowcount
+                # 未命中任何记录等同于更新失败，必须回退文件
+                if affected == 0:
+                    raise RuntimeError(f"数据库未命中任何记录 (ids={matched_ids})")
                 # 文件已移动后立即提交对应 DB 更新；否则中途失败会回滚全部
                 # UPDATE，留下大量「文件已改名、数据库仍指旧路径」的死链。
                 conn.commit()
-                success_moved += 1
             except Exception as e:
-                print(f"[-] 移动文件失败 {os.path.basename(src_path)}: {e}")
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    os.replace(dst_path, src_path)
+                    print(f"[-] DB 更新失败，已回退文件 {os.path.basename(dst_path)} -> {os.path.basename(src_path)}: {e}")
+                except Exception as e2:
+                    print(f"[-] DB 更新失败且文件回退失败 {dst_path}: {e}; {e2}")
                 stats["error"] += 1
+                continue
+            success_moved += 1
         conn.commit()
         print(f"[+] 物理修复完成！成功移动并更新了 {success_moved} 个文件。")
     else:
@@ -854,6 +960,7 @@ def run_fix_names_and_paths(args):
     print(f"[+] 发现 {len(mismatches)} 个文件名日期与数据库不符的文件。")
 
     phase2_success = 0
+    phase2_reserved = set()  # H1: Phase 2 预览阶段同样只做纯探测，不创建占位文件
     if mismatches:
         print(f"\n{'='*60}")
         print(f"  Phase 2: 准备处理 {len(mismatches)} 个文件...")
@@ -867,15 +974,9 @@ def run_fix_names_and_paths(args):
             new_filename = f"{db_date}_{fn_title_part}.pdf"
             target_dir = os.path.join(pdf_base, target_year)
 
-            if do_run:
-                if not os.path.exists(target_dir):
-                    os.makedirs(target_dir, exist_ok=True)
-                dst_path = generate_unique_path(target_dir, new_filename)
-            else:
-                dst_path = os.path.join(target_dir, new_filename)
-                if os.path.exists(dst_path):
-                    name, ext = os.path.splitext(new_filename)
-                    dst_path = os.path.join(target_dir, f"{name}_1{ext}")
+            # H1: 预览阶段纯探测目标名（零文件副作用）；实际落盘名在 do_run 时原子抢占，
+            # DB 回写使用实际 basename，避免 dry-run 污染目录或预览/执行口径漂移
+            planned_dst = _plan_unique_path(target_dir, new_filename, phase2_reserved)
 
             # 只把 pdf_path 写回真正指向该文件的那条记录（按文件名匹配）。
             # 无法唯一确定时必须跳过移动：只挪文件不更新数据库会形成死链。
@@ -885,30 +986,65 @@ def run_fix_names_and_paths(args):
                 if db_pdf and os.path.basename(db_pdf).lower() == filename.lower():
                     matched_ids.append(r["id"])
             if not matched_ids and len(matched_records) == 1:
-                matched_ids = [matched_records[0]["id"]]
+                # M9: 唯一记录若 pdf_path 已指向现存文件，不得顶替正主
+                _only = matched_records[0]
+                _db_pdf = (_only.get("pdf_path") or "").replace("\\", "/")
+                if not (_db_pdf and _pdf_file_exists(_db_pdf)):
+                    matched_ids = [_only["id"]]
             if not matched_ids:
                 print(f"    [!] 命中 {len(matched_records)} 条同标题记录但无法确定归属，跳过移动以避免数据库断链: {filename}")
                 continue
             rel_src = os.path.relpath(src_path, pdf_base)
-            rel_dst = os.path.relpath(dst_path, pdf_base)
+            rel_dst = os.path.relpath(planned_dst, pdf_base)
             print(f"  [PLAN] ID: {matched_ids} | pdf/{rel_src} -> pdf/{rel_dst}")
 
             if do_run:
+                # 物理移动与 DB 更新分离：DB 失败必须把文件移回，否则形成死链
+                dst_path = None
                 try:
-                    os.rename(src_path, dst_path)
-                    # 统一写回相对路径（pdf/年份/文件名.pdf），与爬虫入库格式保持一致
+                    dst_path = _materialize_move_plan(planned_dst)
+                    # L14: 目录创建纳入 try，异常时只跳过本条而非中断整轮
+                    if not os.path.exists(target_dir):
+                        os.makedirs(target_dir, exist_ok=True)
+                    os.replace(src_path, dst_path)
+                except Exception as e:
+                    print(f"    [-] 修复失败: {e}")
+                    if dst_path and os.path.isfile(dst_path) and os.path.getsize(dst_path) == 0:
+                        try:
+                            os.remove(dst_path)
+                        except OSError:
+                            pass
+                    stats["error"] += 1
+                    continue
+
+                try:
+                    # 文件已移动，to_relative_path 若抛异常也必须走下方回退路径
                     new_pdf_path = to_relative_path(dst_path)
+                    affected = 0
                     if matched_ids:
                         id_placeholders = ",".join("?" for _ in matched_ids)
                         cursor.execute(
                             f"UPDATE resources SET pdf_path = ? WHERE id IN ({id_placeholders})",
                             [new_pdf_path] + matched_ids
                         )
-                        # 文件移动后立即提交，避免后续中断导致数据库仍指向旧路径
-                        conn.commit()
-                    phase2_success += 1
+                        affected = cursor.rowcount
+                    if affected == 0:
+                        raise RuntimeError(f"数据库未命中任何记录 (ids={matched_ids})")
+                    # 文件移动后立即提交，避免后续中断导致数据库仍指向旧路径
+                    conn.commit()
                 except Exception as e:
-                    print(f"    [-] 修复失败: {e}")
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    try:
+                        os.replace(dst_path, src_path)
+                        print(f"    [-] DB 更新失败，已回退文件 {os.path.basename(dst_path)} -> {os.path.basename(src_path)}: {e}")
+                    except Exception as e2:
+                        print(f"    [-] DB 更新失败且文件回退失败 {dst_path}: {e}; {e2}")
+                    stats["error"] += 1
+                    continue
+                phase2_success += 1
 
         if do_run:
             conn.commit()
@@ -935,6 +1071,23 @@ def run_fix_names_and_paths(args):
 # ===================================================================
 # 功能 3: redownload - 重新下载体积小于 20KB 的 PDF
 # ===================================================================
+def _resolve_pdf_abs_path(pdf_path: str):
+    """把相对 pdf_path 解析为本地绝对路径（与 _pdf_file_exists 同一套候选规则）"""
+    if not pdf_path:
+        return ""
+    normalized = str(pdf_path).replace("\\", "/").lstrip("/")
+    candidates = [str(pdf_path), os.path.join(PDF_BASE_DIR, normalized)]
+    if normalized.startswith("pdf/"):
+        candidates.append(os.path.join(PDF_BASE_DIR, normalized[4:]))
+    # 与 _pdf_file_exists 保持同一套候选规则：兼容项目内 pdf/ 历史产物
+    candidates.append(os.path.join(PROJECT_ROOT, normalized))
+    if not normalized.startswith("pdf/"):
+        candidates.append(os.path.join(PROJECT_ROOT, "pdf", normalized))
+    for c in candidates:
+        if os.path.isfile(c):
+            return c
+    return ""
+
 def _pdf_file_exists(pdf_path: str) -> bool:
     """判断数据库中的 pdf_path 在本地是否真实存在（兼容绝对/相对路径）"""
     if not pdf_path:
@@ -1081,6 +1234,10 @@ def run_redownload_small_pdfs(args):
         conn.close()
         return
 
+    # 覆盖 PDF 与批量改 URL 前先落库备份；旧 PDF 另行留存隔离副本
+    backup_db(db_path, prefix_tag="redownload")
+    pdf_backup_tag = f"redownload_{get_timestamp()}_{uuid.uuid4().hex[:8]}"
+
     print(f"\n[*] 准备拉起 Playwright 重新下载 {len(to_download)} 个 PDF 文件...")
     success_count = 0
     fail_count = 0
@@ -1101,8 +1258,18 @@ def run_redownload_small_pdfs(args):
             old_domain = urlparse(curr_url).netloc.split(':')[0] if curr_url else ""
 
             print(f"\n[*] [{idx}/{len(to_download)}] 正在请求: {curr_url} (来源: {source}, 当前大小: {size_kb:.2f} KB)")
-            page = context.new_page()
             try:
+                old_pdf_backup = _backup_pdf_file(
+                    file_path, pdf_backup_tag, os.path.relpath(file_path, pdf_base)
+                )
+                print(f"    覆盖前副本: {old_pdf_backup}")
+            except Exception as backup_e:
+                print(f"  [-] 旧 PDF 备份失败，跳过覆盖 {file_path}: {backup_e}")
+                fail_count += 1
+                continue
+            page = None
+            try:
+                page = context.new_page()
                 is_valid, new_size_kb, status_msg, page_html = render_pdf_page(page, curr_url, file_path, source)
                 if is_valid:
                     success_count += 1
@@ -1116,7 +1283,14 @@ def run_redownload_small_pdfs(args):
                         if extracted:
                             save_cached_domains(source, extracted)
 
-                    candidate_domains = get_latest_mirror_domains(source, exclude_domain=old_domain)
+                    # M12: 原 URL 为空或缺少详情页 path 时禁止域名自愈，
+                    # 否则 replace_domain_in_url("") 会拼出镜像站首页，
+                    # 渲染出首页垃圾 PDF 覆盖原文件并误计成功。
+                    _parsed_curr = urlparse(curr_url or "")
+                    can_self_heal = bool(_parsed_curr.netloc and _parsed_curr.path.strip("/"))
+                    if not can_self_heal:
+                        print(f"  [-] 原 URL 无效或为首页，跳过域名自愈以免覆盖为首页 PDF: {curr_url!r}")
+                    candidate_domains = get_latest_mirror_domains(source, exclude_domain=old_domain) if can_self_heal else []
                     recovered = False
                     if candidate_domains:
                         for cand in candidate_domains:
@@ -1166,7 +1340,11 @@ def run_redownload_small_pdfs(args):
                 print(f"  [-] 下载处理异常: {download_err}")
                 fail_count += 1
             finally:
-                page.close()
+                if page is not None:
+                    try:
+                        page.close()
+                    except Exception as close_err:
+                        print(f"  [-] 关闭页面异常: {close_err}")
             time.sleep(random.uniform(1.5, 3.0))
     except Exception as run_e:
         print(f"[-] Playwright 运行异常: {run_e}")
@@ -1186,7 +1364,7 @@ def run_redownload_small_pdfs(args):
 
 
 # ===================================================================
-# 功能 4: rebuild - 重建缺失的 PDF 文件并路径相对化 (多线程并发)
+# 缺失 PDF 并发下载器（供功能 4: rebuild 使用）
 # ===================================================================
 class MissingPDFDownloader:
     """缺失 PDF 并发下载与渲染器"""
@@ -1201,29 +1379,37 @@ class MissingPDFDownloader:
         self.success = 0
         self.not_found = 0
         self.failed = 0
-        self.start_time = 0
+        self.start_time = time.time()
         
         # 线程安全数据库写入锁
         self.db_lock = threading.Lock()
 
     def update_progress_file(self, current_item_info: str = ""):
         """更新 JSON 进度文件供前台/监控读取"""
+        # L10: 在锁内取计数快照，避免多线程读到中间态导致进度回退
+        with self.lock:
+            processed = self.processed
+            success = self.success
+            not_found = self.not_found
+            failed = self.failed
+            total = self.total
         now = time.time()
-        elapsed = max(0.1, now - self.start_time)
-        speed = self.processed / elapsed
-        remaining = self.total - self.processed
+        start_time = self.start_time if self.start_time > 0 else now
+        elapsed = max(0.1, now - start_time)
+        speed = processed / elapsed
+        remaining = total - processed
         eta = remaining / speed if speed > 0 else 0
 
         data = {
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "status": "RUNNING" if self.processed < self.total else "COMPLETED",
-            "total": self.total,
-            "processed": self.processed,
+            "status": "RUNNING" if processed < total else "COMPLETED",
+            "total": total,
+            "processed": processed,
             "remaining": remaining,
-            "success": self.success,
-            "not_found_404": self.not_found,
-            "failed": self.failed,
-            "percent": round((self.processed / self.total * 100) if self.total > 0 else 0, 2),
+            "success": success,
+            "not_found_404": not_found,
+            "failed": failed,
+            "percent": round((processed / total * 100) if total > 0 else 0, 2),
             "speed_per_sec": round(speed, 2),
             "elapsed_seconds": round(elapsed, 1),
             "eta_seconds": round(eta, 1),
@@ -1256,11 +1442,12 @@ class MissingPDFDownloader:
 
     def process_single_record(self, record: dict):
         """单个记录的下载与渲染工作单元"""
-        r_id = record["id"]
-        title = record["title"]
-        url = record["url"]
-        publish_time = record["publish_time"]
-        source = record["source"]
+        # L12: 用 .get 防御缺键，避免 KeyError 先于 try 块抛出且被静默吞掉
+        r_id = record.get("id")
+        title = record.get("title") or "untitled"
+        url = record.get("url") or ""
+        publish_time = record.get("publish_time") or ""
+        source = record.get("source") or "unknown"
 
         config = CONFIG_MAP.get(source) or PDFRenderConfig()
         
@@ -1296,11 +1483,17 @@ class MissingPDFDownloader:
                         "SELECT pdf_path FROM resources WHERE id = ?", (r_id,)
                     ).fetchone()
                     pdf_rel = (row[0] if row else "") or ""
+                    pdf_read_ok = True
                 except Exception:
+                    # M8: 读库失败（并发 database is locked）不得当作「字段为空」，
+                    # 否则仍存在的 PDF 会被误清 pdf_path 变成孤儿。
                     pdf_rel = ""
+                    pdf_read_ok = False
                 finally:
                     chk_conn.close()
-                if _pdf_file_exists(pdf_rel):
+                if not pdf_read_ok:
+                    item_status = f"[-] 页面 404，读取记录失败，保留 pdf_path ID={r_id} 来源={source}"
+                elif _pdf_file_exists(pdf_rel):
                     item_status = f"[-] 页面 404，但本地 PDF 仍存在，已保留 pdf_path ID={r_id} 来源={source}"
                 elif self._db_update("UPDATE resources SET pdf_path = '' WHERE id = ?", (r_id,)):
                     item_status = f"[-] 页面 404 (已清理 pdf_path) ID={r_id} 来源={source}"
@@ -1334,7 +1527,15 @@ class MissingPDFDownloader:
                         generated_path = rel_pdf_path
                         item_status = f"[+] 渲染成功 ID={r_id} 来源={source} -> {rel_pdf_path}"
                     else:
-                        item_status = f"[-] 渲染成功但数据库写回失败 ID={r_id} 来源={source} -> {rel_pdf_path}"
+                        # M13: 写库失败时删除已落盘 PDF，避免下次 rebuild
+                        # 生成 _1/_2 递增副本，孤儿文件线性累积。
+                        _orphan_abs = _resolve_pdf_abs_path(rel_pdf_path)
+                        if _orphan_abs and os.path.exists(_orphan_abs):
+                            try:
+                                os.remove(_orphan_abs)
+                            except OSError:
+                                pass
+                        item_status = f"[-] 渲染成功但数据库写回失败（已删除孤儿 PDF）ID={r_id} 来源={source} -> {rel_pdf_path}"
                 else:
                     with self.lock:
                         self.processed += 1
@@ -1361,7 +1562,8 @@ class MissingPDFDownloader:
         with self.lock:
             pct = (self.processed / self.total * 100) if self.total > 0 else 0
             now = time.time()
-            total_elapsed = max(0.1, now - self.start_time)
+            start_time = self.start_time if self.start_time > 0 else now
+            total_elapsed = max(0.1, now - start_time)
             speed = self.processed / total_elapsed
             rem_sec = (self.total - self.processed) / speed if speed > 0 else 0
             rem_min = rem_sec / 60.0
@@ -1374,6 +1576,7 @@ class MissingPDFDownloader:
         return generated_path
 
     def run(self, missing_records: list):
+        self.start_time = time.time()
         self.total = len(missing_records)
         if self.total == 0:
             print("[+] 经检查，当前没有缺失物理文件的断链记录，全部正常！", flush=True)
@@ -1381,14 +1584,23 @@ class MissingPDFDownloader:
             return
 
         print(f"[+] 发现 {self.total} 条物理文件缺失记录，准备并发下载 (线程数={self.max_workers})...", flush=True)
-        self.start_time = time.time()
         self.update_progress_file("准备就绪")
 
         try:
             with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
                 futures = [executor.submit(self.process_single_record, rec) for rec in missing_records]
-                for _ in as_completed(futures):
-                    pass
+                try:
+                    for fut in as_completed(futures):
+                        # M14: 必须调用 result() 才能暴露 worker 内部异常，
+                        # 原实现空 pass 会静默吞掉所有未捕获异常。
+                        try:
+                            fut.result()
+                        except Exception as e:
+                            print(f"[-] 工作线程异常: {e}", flush=True)
+                except KeyboardInterrupt:
+                    for f in futures:
+                        f.cancel()
+                    raise
                 # 各 worker 已在 process_single_record 的 finally 中自行清理线程本地
                 # 浏览器资源（资源只能在其创建线程内销毁），此处无需再向线程池
                 # 提交清理任务，否则哪个 worker 领到任务不确定、清理不彻底。
@@ -1415,7 +1627,15 @@ def run_rebuild(args):
     db_path = getattr(args, "db", None) or get_db_path()
     base_dir = os.path.abspath(PDF_BASE_DIR)
     project_dir = PROJECT_ROOT
-    workers = getattr(args, "workers", 4) or 4
+    # L11: 负数/零会让 ThreadPoolExecutor 抛裸 ValueError
+    # 命令行/配置若传入非法字符串，int() 失败同样回退默认值，避免 TypeError
+    try:
+        workers = int(getattr(args, "workers", 4) or 4)
+    except (TypeError, ValueError):
+        workers = 4
+    if workers < 1:
+        print("[-] workers 必须为正整数，已回退为 4", flush=True)
+        workers = 4
     do_run = resolve_run_mode(args, allow_yes=False)
 
     print("=" * 60)
@@ -1436,6 +1656,10 @@ def run_rebuild(args):
             print(f"[-] PDF 根目录不存在: {base_dir}，疑似磁盘未挂载或配置错误，已拒绝执行 rebuild。")
             return
         print(f"[*] PDF 根目录不存在（预览模式继续）: {base_dir}")
+
+    # 路径相对化、404 清理和重新生成 PDF 都可能写库；正式执行前统一备份
+    if do_run:
+        backup_db(db_path, prefix_tag="rebuild")
 
     print("[*] 正在扫描 PDF 物理文件...")
     phys_files = set()
@@ -1682,6 +1906,9 @@ def _move_orphans_to_root(db_path, pdf_base, args):
 
     # 4. 执行自动关联（将关联到的 pdf_path 写入数据库，需显式 --run）
     run_now = resolve_run_mode(args, allow_yes=False)
+    if run_now:
+        backup_db(db_path, prefix_tag="orphan_associate")
+        orphan_backup_tag = f"orphan_associate_{get_timestamp()}_{uuid.uuid4().hex[:8]}"
     if associated:
         if not run_now:
             print(f"\n[*] 【预览】发现 {len(associated)} 个PDF文件可通过标题匹配到数据库记录（pdf_path 为空），"
@@ -1767,6 +1994,12 @@ def _move_orphans_to_root(db_path, pdf_base, args):
         fn = item["filename"]
         full_path = item["path"]
         yf = item["folder"]
+        try:
+            retained_copy = _backup_pdf_file(full_path, orphan_backup_tag, f"{yf}/{fn}")
+            print(f"  [*] 移动前副本: {retained_copy}")
+        except Exception as e:
+            print(f"  [-] 移动前副本留存失败，跳过 {fn}: {e}")
+            continue
         try:
             dst_path = os.path.join(pdf_base, fn)
             # 避免重名
@@ -1965,31 +2198,64 @@ def _restore_orphans_from_root(db_path, pdf_base, args):
         conn.close()
         return
 
+    backup_db(db_path, prefix_tag="orphan_restore")
+    orphan_backup_tag = f"orphan_restore_{get_timestamp()}_{uuid.uuid4().hex[:8]}"
+
     # 6. 执行移动
     print("[*] 正在移动文件...")
     moved_count = 0
+    error_count = 0
     for src_path, dst_path, filename, year, restore_ids in restore_plans:
+        try:
+            retained_copy = _backup_pdf_file(src_path, orphan_backup_tag, f"{year}/{filename}")
+            print(f"  [*] 归位前副本: {retained_copy}")
+        except Exception as e:
+            print(f"  [-] 归位前副本留存失败，跳过 {filename}: {e}")
+            error_count += 1
+            continue
+        # 物理移动与 DB 更新分离：DB 失败必须把文件移回原位，避免留下死链
         try:
             dst_dir = os.path.dirname(dst_path)
             if not os.path.exists(dst_dir):
                 os.makedirs(dst_dir, exist_ok=True)
             os.rename(src_path, dst_path)
+        except Exception as e:
+            print(f"  [-] 移动失败 {filename}: {e}")
+            error_count += 1
+            continue
+
+        try:
+            # 文件已移动，to_relative_path 若抛异常也必须走下方回退路径
+            new_rel = to_relative_path(dst_path)
+            affected = 0
             if restore_ids:
-                new_rel = to_relative_path(dst_path)
                 placeholders = ",".join("?" for _ in restore_ids)
                 cursor.execute(
                     f"UPDATE resources SET pdf_path = ? WHERE id IN ({placeholders})",
                     [new_rel] + restore_ids,
                 )
-                # 文件移动后立即提交，避免中途失败导致 DB 回滚成死链
-                conn.commit()
-            print(f"  [+] 已移动: {filename} -> {year}/{os.path.basename(dst_path)}")
-            moved_count += 1
+                affected = cursor.rowcount
+            if affected == 0:
+                raise RuntimeError(f"数据库未命中任何记录 (ids={restore_ids})")
+            # 文件移动后立即提交，避免中途失败导致 DB 回滚成死链
+            conn.commit()
         except Exception as e:
-            print(f"  [-] 移动失败 {filename}: {e}")
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            try:
+                os.rename(dst_path, src_path)
+                print(f"  [-] DB 更新失败，已回退文件 {os.path.basename(dst_path)} -> {os.path.basename(src_path)}: {e}")
+            except Exception as e2:
+                print(f"  [-] DB 更新失败且文件回退失败 {dst_path}: {e}; {e2}")
+            error_count += 1
+            continue
+        print(f"  [+] 已移动: {filename} -> {year}/{os.path.basename(dst_path)}")
+        moved_count += 1
 
     conn.commit()
-    print(f"\n[+] 成功移动 {moved_count}/{len(restore_plans)} 个文件。")
+    print(f"\n[+] 成功移动 {moved_count}/{len(restore_plans)} 个文件，失败 {error_count} 个。")
     conn.close()
 
 
@@ -2104,7 +2370,10 @@ def run_associate(args):
     rows = cursor.fetchall()
     print(f"[+] 成功加载 {len(rows)} 条数据库记录。")
 
-    known_sources = set(r["source"].lower() for r in rows if r["source"])
+    # H29: 来源后缀白名单必须合并全局 KNOWN_SOURCES 与库内 source，并统一小写，
+    # 否则库里未出现过的站点后缀（如 seju）无法从文件名剥离，孤儿 PDF 回填失败
+    known_sources = {s.lower() for s in KNOWN_SOURCES}
+    known_sources |= {str(r["source"]).strip().lower() for r in rows if r["source"]}
 
     def _db_rel_path(raw_path: str) -> str:
         """把数据库 pdf_path 归一化为相对 PDF 根目录的路径（兼容绝对/相对写法）"""
@@ -2564,7 +2833,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-
-
