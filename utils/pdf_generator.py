@@ -704,7 +704,7 @@ def build_pdf_render_config(source):
             need_img_proxy=False,
             wait_until="domcontentloaded",
             pre_access_url=None,
-            referer="https://gcbt.net/",
+            referer="https://guochanbt.com/",
             need_lazy_scroll=True,
             emulate_media="screen",
             ad_selectors=list(_GCBT_AD_SELECTORS),

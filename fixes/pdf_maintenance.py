@@ -237,7 +237,7 @@ def infer_source(source, url="", pdf_path="", title=""):
                 return s
         if "seju.life" in netloc:
             return "seju"
-        if "gcbt.net" in netloc:
+        if "gcbt.net" in netloc or "guochanbt.com" in netloc:
             return "gcbt"
         if "u3c3.com" in netloc:
             return "u3c3"

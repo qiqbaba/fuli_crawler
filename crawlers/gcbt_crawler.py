@@ -19,11 +19,11 @@ class GcbtCrawler(PlaywrightBaseCrawler):
 
     def __init__(self, db_manager):
         super().__init__(db_manager, "gcbt")
-        self.base_url = "https://gcbt.net/"
-        self.target_domain = "gcbt.net"
+        self.base_url = "https://guochanbt.com/"
+        self.target_domain = "guochanbt.com"
         self.use_persistent_context = True
-        self.proxy_test_url = "https://gcbt.net/"
-        self.proxy_expected_content = "GCBT"
+        self.proxy_test_url = "https://guochanbt.com/"
+        self.proxy_expected_content = "国产BT"
         self.check_resource_link = True  # 启用磁力链接二次去重
         self.site_unavailable = False    # 站点级 5xx 故障时跳过本次抓取，避免误报爬虫熔断
         # 默认早停阈值为连续 20 条已存在记录
@@ -45,7 +45,7 @@ class GcbtCrawler(PlaywrightBaseCrawler):
     def _site_available(self, attempts=6):
         """探测站点是否可用。
 
-        2026-12 起 gcbt.net 全站返回 Cloudflare 520（源站故障），
+        2026-12 起 gcbt.net 301 跳转到 guochanbt.com（页面标题为「国产BT」），
         继续抓取只会连续 5 页网络失败并触发熔断，把 GitHub Action 标红。
         这里先做健康检查，源站恢复后再正常抓取。
 
@@ -193,8 +193,8 @@ class GcbtCrawler(PlaywrightBaseCrawler):
                     if full_url not in seen_urls:
                         seen_urls.add(full_url)
                         title = a_tag.get_text().strip() or a_tag.get('title', '').strip()
-                        if title.endswith(" - GCBT"):
-                            title = title[:-7].strip()
+                        if title.endswith(" - 国产BT"):
+                            title = title.removesuffix(" - 国产BT").strip()
                         parsed_items.append({
                             'url': full_url,
                             'title': title,
@@ -225,8 +225,8 @@ class GcbtCrawler(PlaywrightBaseCrawler):
             title = title_meta.get('content', '').strip()
         else:
             title = soup.title.text.strip() if soup.title else "无标题"
-        if title.endswith(" - GCBT"):
-            title = title[:-7].strip()
+        if title.endswith(" - 国产BT"):
+            title = title.removesuffix(" - 国产BT").strip()
             
         # 2. 解析发布时间
         pub_time = "Unknown_Date"
